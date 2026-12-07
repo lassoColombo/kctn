@@ -158,13 +158,13 @@ The resource argument is resolved against the discovery cache, so every spelling
 | plural | `nuke get pods` |
 | singular | `nuke get pod` |
 | kind | `nuke get Pod` |
-| `name.group` | `nuke get deploy.apps`, `nuke get pods.metrics.k8s.io` |
+| `name.group` | `nuke get deploy.apps`, `nuke get pods.metrics.k8s.io`, `nuke get sc.storage` |
 | `name.version.group` | `nuke get hpa.v1.autoscaling` |
 | `version/plural` | `nuke get v1/pods` |
 | `group/version/plural` | `nuke get metrics.k8s.io/v1beta1/pods` |
 | category | `nuke get all` |
 
-A bare name resolves as kubectl resolves it: a category first, then a plural or singular name in any group, then a short name, then a kind, the core group and then the server's group order deciding within each step. So `apps` on a Rancher cluster is `apps.catalog.cattle.io` even though Argo CD lists `apps` as a short name. When two groups serve the same plural, `name.group` picks the group (at its preferred version); `name.version.group` and the slash forms also reach a non-preferred version.
+A bare name resolves as kubectl resolves it: a category first, then a plural or singular name in any group, then a short name, then a kind, the core group and then the server's group order deciding within each step. So `apps` on a Rancher cluster is `apps.catalog.cattle.io` even though Argo CD lists `apps` as a short name. When two groups serve the same plural, `name.group` picks the group (at its preferred version), and like kubectl it takes the start of a group's name for the whole (`sc.storage` is `storage.k8s.io`'s; when several groups start alike, the same order decides, so `statefulsets.apps` stays the built-in one); `name.version.group` names its group exactly, and it and the slash forms also reach a non-preferred version.
 
 A category can't return a table: its rows have different shapes, and nushell tables are homogeneous. It returns a **record instead, one field per resource**, which `transpose` turns back into something pipeable:
 

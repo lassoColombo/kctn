@@ -147,7 +147,9 @@ so the two agree by construction. Views from that one list:
 - `find` resolves a bare name in kubectl's tiers (`shortcutExpander`, then the
   `PriorityRESTMapper`): plural or singular in any group, then short names, then
   kinds, first claimant winning within a tier; then kubectl's `resource.group`
-  and `resource.version.group` forms. `resolve` adds `version/plural` and
+  (the group may be the start of a group's name, `sc.storage`, the first group
+  in priority order winning) and `resource.version.group` (exact) forms.
+  `resolve` adds `version/plural` and
   `group/version/plural`; commands call `resolve`.
 - `names()`: the one name each reachable resource is typed as, for completion.
 - `served()`: one entry per group+plural at kubectl's version, i.e.

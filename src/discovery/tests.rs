@@ -125,6 +125,44 @@ fn served_keeps_every_group_and_versions_lists_all() {
     );
 }
 
+/// kubectl's `alias.group` takes any group the given one is a prefix of,
+/// in priority order; `alias.version.group` takes its group exactly.
+#[test]
+fn a_group_may_be_a_prefix() {
+    let cache = build(
+        vec![
+            entry("apps", "v1", "statefulsets", "StatefulSet"),
+            entry("storage.k8s.io", "v1", "storageclasses", "StorageClass"),
+            entry("apps.kruise.io", "v1beta1", "statefulsets", "StatefulSet"),
+            with_shorts(
+                entry("apps.kruise.io", "v1alpha1", "clonesets", "CloneSet"),
+                "cloneset",
+                &["clone"],
+            ),
+        ],
+        &[
+            group("apps", &["v1"]),
+            group("storage.k8s.io", &["v1"]),
+            group("apps.kruise.io", &["v1beta1", "v1alpha1"]),
+        ],
+    );
+    let group = |name: &str| cache.find(name).map(|e| e.group.as_str());
+    assert_eq!(group("storageclass.storage"), Some("storage.k8s.io"));
+    assert_eq!(group("storageclasses.storage.k8s"), Some("storage.k8s.io"));
+    assert_eq!(group("StorageClass.STORAGE"), Some("storage.k8s.io"));
+    // The higher-priority group first, whether its name is exact or not.
+    assert_eq!(group("statefulsets.apps"), Some("apps"));
+    assert_eq!(group("statefulsets.apps.kruise"), Some("apps.kruise.io"));
+    // A short name too, as kubectl's shortcut expander prefixes groups.
+    assert_eq!(group("clone.apps"), Some("apps.kruise.io"));
+    // A prefix of the name, not of a dotted segment: `storag` is one.
+    assert_eq!(group("storageclasses.storag"), Some("storage.k8s.io"));
+    assert_eq!(group("storageclasses.k8s.io"), None);
+    // A version names its group exactly.
+    assert_eq!(group("storageclasses.v1.storage"), None);
+    assert_eq!(group("statefulsets.v1beta1.apps.kruise.io"), Some("apps.kruise.io"));
+}
+
 fn with_shorts(mut e: ResourceEntry, singular: &str, shorts: &[&str]) -> ResourceEntry {
     e.singular = singular.into();
     e.short_names = shorts.iter().map(|s| s.to_string()).collect();

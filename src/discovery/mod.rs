@@ -110,9 +110,13 @@ impl DiscoveryCache {
     /// case-insensitive, in that order of precedence — to its resource, or
     /// one of kubectl's qualified forms:
     ///
-    /// * `alias.version.group` (`deployments.v1.apps`) — that exact version;
+    /// * `alias.version.group` (`deployments.v1.apps`) — that exact version
+    ///   of that exact group;
     /// * `alias.group` (`deployments.apps`, `pods.metrics.k8s.io`) — the
-    ///   highest-priority version of that alias within that group.
+    ///   highest-priority resource of that alias in a group whose name
+    ///   starts with `group`, as kubectl's `DefaultRESTMapper` matches it:
+    ///   `storageclass.storage` is `storage.k8s.io`'s, and `statefulsets.apps`
+    ///   stays the `apps` group's over `apps.kruise.io`'s, which comes later.
     ///
     /// Like kubectl's `ParseResourceArg`, the fully-qualified reading is tried
     /// first and the group reading is the fallback, so `pods.metrics.k8s.io`
@@ -126,9 +130,16 @@ impl DiscoveryCache {
         let (alias, rest) = name.split_once('.')?;
         let in_group = |group: &str, version: Option<&str>| {
             self.all.iter().find(|e| {
-                e.group.eq_ignore_ascii_case(group)
-                    && version.is_none_or(|v| e.version.eq_ignore_ascii_case(v))
-                    && e.answers_to(alias)
+                let in_group = match version {
+                    Some(v) => {
+                        e.group.eq_ignore_ascii_case(group) && e.version.eq_ignore_ascii_case(v)
+                    }
+                    None => e
+                        .group
+                        .get(..group.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(group)),
+                };
+                in_group && e.answers_to(alias)
             })
         };
         rest.split_once('.')
