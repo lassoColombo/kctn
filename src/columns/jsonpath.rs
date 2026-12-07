@@ -79,6 +79,14 @@ impl Path {
         })
     }
 
+    /// Whether the path reaches at most one node, whatever the object: only
+    /// members and indexes, no wildcard, range, filter or descent.
+    pub fn reaches_one(&self) -> bool {
+        self.0
+            .iter()
+            .all(|segment| matches!(segment, Segment::Member(_) | Segment::Index(_)))
+    }
+
     /// Parse `text`, which may start with `$` or `{` as kubectl allows.
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
@@ -510,6 +518,22 @@ mod tests {
     fn recursive() {
         assert_eq!(strings("..name")[0], "p1");
         assert_eq!(strings("..name").len(), 4);
+    }
+
+    #[test]
+    fn a_path_of_members_and_indexes_reaches_one_node() {
+        for (path, one) in [
+            (".spec.items", true),
+            (".spec.items[0].name", true),
+            (".spec.items[-1]", true),
+            (".spec.items[*].name", false),
+            (".spec.items[0:1]", false),
+            (".spec.items[?(@.n==1)]", false),
+            ("..name", false),
+            (".spec.*", false),
+        ] {
+            assert_eq!(Path::parse(path).unwrap().reaches_one(), one, "{path}");
+        }
     }
 
     #[test]

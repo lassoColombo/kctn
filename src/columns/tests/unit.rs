@@ -68,6 +68,57 @@ fn rendered(
     super::render(&Value::record(rec, span))
 }
 
+/// Whether a list column unwraps an array follows from its path, never from
+/// how many nodes the object happens to have: `.spec.ports[*].names` is one
+/// entry per port, a Service with one port included.
+#[test]
+fn a_list_follows_its_path_not_the_object() {
+    use crate::columns::{Agg, Column, Dflt, Source, Ty};
+    let column = |name: &str, path: &str, agg: Agg| Column {
+        name: name.into(),
+        source: Source::Path {
+            paths: vec![path.into()],
+            ty: Ty::Native,
+            agg,
+        },
+        default: Dflt::None,
+        priority: 0,
+    };
+    let columns = Columns::bind(
+        vec![
+            column("ports", ".spec.ports", Agg::All),
+            column("names", ".spec.ports[*].names", Agg::All),
+            column("portCount", ".spec.ports", Agg::Count),
+            column("nameCount", ".spec.ports[*].names", Agg::Count),
+            column("limitCount", ".spec.ports[*].limits", Agg::Count),
+        ],
+        &[],
+        false,
+        None,
+    );
+    let span = Span::test_data();
+    let strings = |items: &[&str]| {
+        Value::list(items.iter().map(|s| Value::string(*s, span)).collect(), span)
+    };
+    for ports in [
+        json!([{"names": ["a", "b"], "limits": {"x": 1, "y": 2}}]),
+        json!([{"names": ["a", "b"], "limits": {"x": 1, "y": 2}}, {"names": ["c"], "limits": {}}]),
+    ] {
+        let n = ports.as_array().unwrap().len() as i64;
+        let object = json!({"metadata": {"name": "s"}, "spec": {"ports": ports}});
+        let row = columns.row(&object, None, false, false, span);
+        let lists = [strings(&["a", "b"]), strings(&["c"])];
+        assert_eq!(
+            row.get("names"),
+            Some(&Value::list(lists[..n as usize].to_vec(), span)),
+        );
+        assert_eq!(row.get("ports").unwrap().as_list().unwrap().len() as i64, n);
+        assert_eq!(row.get("portCount"), Some(&Value::int(n, span)));
+        assert_eq!(row.get("nameCount"), Some(&Value::int(n, span)));
+        assert_eq!(row.get("limitCount"), Some(&Value::int(n, span)));
+    }
+}
+
 #[test]
 fn a_crd_column_reads_the_object_natively() {
     let columns = Columns::resolve(

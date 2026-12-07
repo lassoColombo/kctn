@@ -82,14 +82,6 @@ pub struct Leaf {
 }
 
 impl Leaf {
-    /// The leaf of a node the schema says nothing of.
-    pub const fn untyped() -> Self {
-        Self {
-            shape: None,
-            key: None,
-        }
-    }
-
     /// Whether the schema types the node at all.
     pub fn is_typed(&self) -> bool {
         self.shape.is_some()

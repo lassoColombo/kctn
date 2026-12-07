@@ -145,11 +145,11 @@ pub enum Grammar {
 pub enum Agg {
     /// The first node, as the apiserver prints a CRD column.
     First,
-    /// Every node, as a list; a lone array is the list itself; empty when
-    /// none.
+    /// Every node, as a list; the array a path of members and indexes
+    /// reaches is the list itself; empty when none.
     All,
-    /// How many: the length of the one array or object reached, else the
-    /// number of nodes.
+    /// How many: the length of the array or object a path of members and
+    /// indexes reaches, else the number of nodes.
     Count,
     /// The greatest node (numbers by value, strings lexically: timestamps
     /// sort as they read).
@@ -493,10 +493,12 @@ impl Columns {
 impl Resolved {
     fn value(&self, object: &Json, cells: Option<&[Json]>, span: Span) -> Value {
         let value = match &self.read {
-            Read::Path { paths, ty, agg } => {
-                let (leaf, nodes) = eval(paths, object);
-                aggregate(*agg, *ty, leaf, nodes, span)
-            }
+            Read::Path { paths, ty, agg } => match eval(paths, object) {
+                Some((path, leaf, nodes)) => {
+                    aggregate(*agg, *ty, path.reaches_one(), leaf, nodes, span)
+                }
+                None => Value::nothing(span),
+            },
             Read::Cell { index, grammar } => {
                 let cell = cells
                     .and_then(|cells| cells.get(*index))
@@ -514,35 +516,41 @@ impl Resolved {
     }
 }
 
-/// The nodes of the first path that reaches a non-null node, else the
-/// first path's, with that path's leaf.
-fn eval<'a, 'p>(paths: &'p [(Path, Leaf)], object: &'a Json) -> (&'p Leaf, Vec<&'a Json>) {
-    const UNTYPED: &Leaf = &Leaf::untyped();
-    let reaches = |(_, nodes): &(&Leaf, Vec<&Json>)| nodes.iter().any(|n| !n.is_null());
-    let mut results = paths.iter().map(|(p, leaf)| (leaf, p.eval(object)));
-    let first = results.next().unwrap_or((UNTYPED, Vec::new()));
+/// The first path that reaches a non-null node, else the first path, with
+/// its leaf and the nodes it reaches.
+fn eval<'a, 'p>(
+    paths: &'p [(Path, Leaf)],
+    object: &'a Json,
+) -> Option<(&'p Path, &'p Leaf, Vec<&'a Json>)> {
+    let reaches = |(_, _, nodes): &(&Path, &Leaf, Vec<&Json>)| nodes.iter().any(|n| !n.is_null());
+    let mut results = paths.iter().map(|(p, leaf)| (p, leaf, p.eval(object)));
+    let first = results.next()?;
     match reaches(&first) {
-        true => first,
-        false => results.find(reaches).unwrap_or(first),
+        true => Some(first),
+        false => Some(results.find(reaches).unwrap_or(first)),
     }
 }
 
-/// The column's value from the nodes its path reached.
-fn aggregate(agg: Agg, ty: Ty, leaf: &Leaf, nodes: Vec<&Json>, span: Span) -> Value {
+/// The column's value from the nodes its path reached; `one` says the path
+/// reaches at most one node ([`Path::reaches_one`]), so that an array it
+/// reaches is the list itself. Whether a node is unwrapped follows from
+/// the path, never from how many nodes this object happens to have.
+fn aggregate(agg: Agg, ty: Ty, one: bool, leaf: &Leaf, nodes: Vec<&Json>, span: Span) -> Value {
     match agg {
         Agg::First => match nodes.first() {
             Some(node) => typed(ty, node, leaf, span),
             None => Value::nothing(span),
         },
         Agg::All => {
-            // A lone array is the list itself: its elements' leaf.
+            // The array one path reaches is the list itself: its elements'
+            // leaf.
             let element;
-            let (nodes, leaf): (Vec<&Json>, &Leaf) = match nodes.as_slice() {
-                [Json::Array(items)] => {
+            let (nodes, leaf): (Vec<&Json>, &Leaf) = match (one, nodes.as_slice()) {
+                (true, [Json::Array(items)]) => {
                     element = leaf.element();
                     (items.iter().collect(), &element)
                 }
-                [Json::Null] => (Vec::new(), leaf),
+                (_, [Json::Null]) => (Vec::new(), leaf),
                 _ => (nodes, leaf),
             };
             Value::list(
@@ -554,11 +562,11 @@ fn aggregate(agg: Agg, ty: Ty, leaf: &Leaf, nodes: Vec<&Json>, span: Span) -> Va
             )
         }
         Agg::Count => {
-            let count = match nodes.as_slice() {
-                [Json::Array(items)] => items.len(),
-                [Json::Object(map)] => map.len(),
-                [Json::Null] => 0,
-                nodes => nodes.len(),
+            let count = match (one, nodes.as_slice()) {
+                (true, [Json::Array(items)]) => items.len(),
+                (true, [Json::Object(map)]) => map.len(),
+                (_, [Json::Null]) => 0,
+                (_, nodes) => nodes.len(),
             };
             Value::int(count as i64, span)
         }
