@@ -212,7 +212,8 @@ fn an_expression_column_reads_its_cell() {
         {"name": "Hosts", "type": "string", "jsonPath": ".spec.hosts"},
         {"name": "Summary", "type": "string", "expression": "self.spec.hosts.join(' ')"}
     ]}]}});
-    let printer = &crate::columns::crd::columns_of(&crd)["v1"];
+    let crd = crate::columns::crd::Crd::of(&crd);
+    let printer = crd.columns("v1").unwrap();
     let table = table(&[
         ("Name", "string", 0),
         ("Hosts", "string", 0),

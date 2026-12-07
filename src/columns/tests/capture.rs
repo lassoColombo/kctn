@@ -137,9 +137,10 @@ async fn crd_columns(client: &Client, gvr: &Gvr) -> Option<Vec<crate::columns::P
     let request = http::Request::get(url).body(Vec::new()).unwrap();
     let crd: Json = client.request(request).await.ok()?;
     Some(
-        crd::columns_of(&crd)
-            .remove(&gvr.version)
-            .unwrap_or_default(),
+        crd::Crd::of(&crd)
+            .columns(&gvr.version)
+            .unwrap_or_default()
+            .to_vec(),
     )
 }
 

@@ -1,6 +1,7 @@
 //! A custom resource's CRD, as much of it as nuke reads (every served
-//! version's `additionalPrinterColumns`), kept under nuke's cache directory
-//! next to discovery:
+//! version's `additionalPrinterColumns`, and the shape its schema compiles
+//! to, [`schema::of_crd`]), kept under nuke's cache directory next to
+//! discovery:
 //! `<cache root>/crd/<percent-encoded cluster URL>/<plural>.<group>.json`.
 //!
 //! The file also holds the `uid` and `generation` of the CRD it was read
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use super::PrinterColumn;
+use super::schema::{self, Shape};
 use crate::cache;
 use crate::kube_env::KubeEnv;
 use crate::values::{json_array, json_i64, json_str};
@@ -42,12 +44,19 @@ pub fn file(root: &Path, cluster_url: &Uri, group: &str, plural: &str) -> PathBu
 }
 
 /// What nuke keeps of a CRD: which CRD and which change of it was read,
-/// and every served version's printer columns.
+/// and every version's printer columns and shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Crd {
     #[serde(flatten)]
     generation: Generation,
-    versions: BTreeMap<String, Vec<PrinterColumn>>,
+    versions: BTreeMap<String, Version>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Version {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    columns: Vec<PrinterColumn>,
+    shape: Shape,
 }
 
 /// A CRD's `metadata.uid` and `metadata.generation`: equal, the spec nuke
@@ -70,18 +79,38 @@ impl Generation {
 }
 
 impl Crd {
-    /// What nuke keeps of `crd`, the CRD as the apiserver serves it.
+    /// What nuke keeps of `crd`, the CRD as the apiserver serves it: each
+    /// version's printer columns, as the CRD declares them, and the shape
+    /// its schema compiles to.
     pub fn of(crd: &Json) -> Self {
+        let versions = json_array(crd, &["spec", "versions"])
+            .iter()
+            .filter_map(|v| {
+                let name = v.get("name")?.as_str()?.to_string();
+                let columns = json_array(v, &["additionalPrinterColumns"])
+                    .iter()
+                    .filter_map(|c| serde_json::from_value(c.clone()).ok())
+                    .collect();
+                let shape = schema::of_crd(&v["schema"]["openAPIV3Schema"]);
+                Some((name, Version { columns, shape }))
+            })
+            .collect();
         Self {
             generation: Generation::of(crd),
-            versions: columns_of(crd),
+            versions,
         }
     }
 
     /// The printer columns of `version`; `None` for a version the CRD does
-    /// not serve.
+    /// not have.
     pub fn columns(&self, version: &str) -> Option<&[PrinterColumn]> {
-        self.versions.get(version).map(Vec::as_slice)
+        self.versions.get(version).map(|v| v.columns.as_slice())
+    }
+
+    /// The shape of `version`'s schema; `None` for a version the CRD does
+    /// not have.
+    pub fn shape(&self, version: &str) -> Option<&Shape> {
+        self.versions.get(version).map(|v| &v.shape)
     }
 }
 
@@ -151,22 +180,6 @@ fn write(path: &Path, crd: &Crd) -> Result<()> {
     cache::write_atomic(path, &serde_json::to_vec(crd)?)
 }
 
-/// Every served version's `additionalPrinterColumns`, as the CRD declares
-/// them; a version without any has the empty list.
-pub fn columns_of(crd: &Json) -> BTreeMap<String, Vec<PrinterColumn>> {
-    json_array(crd, &["spec", "versions"])
-        .iter()
-        .filter_map(|v| {
-            let name = v.get("name")?.as_str()?.to_string();
-            let columns = json_array(v, &["additionalPrinterColumns"])
-                .iter()
-                .filter_map(|c| serde_json::from_value(c.clone()).ok())
-                .collect();
-            Some((name, columns))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,19 +193,29 @@ mod tests {
                     {"name": "Ready", "type": "string", "jsonPath": ".status.ready"},
                     {"name": "Age", "type": "date", "jsonPath": ".metadata.creationTimestamp", "priority": 1}
                 ]},
-                {"name": "v1beta1"}
+                {"name": "v1beta1", "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "status": {"type": "object", "properties": {"at": {"type": "string", "format": "date-time"}}}
+                }}}}
             ]}
         })
     }
 
     #[test]
-    fn reads_the_columns_of_every_version() {
+    fn reads_the_columns_and_shape_of_every_version() {
         let crd = Crd::of(&crd("u", 1));
         let v1 = crd.columns("v1").unwrap();
         assert_eq!(v1.len(), 2);
         assert_eq!(v1[1].priority, 1);
         assert_eq!(crd.columns("v1beta1"), Some(&[][..]));
         assert_eq!(crd.columns("v2"), None);
+        let typed = |version: &str, path: &str| {
+            let path = super::super::jsonpath::Path::parse(path).unwrap();
+            crd.shape(version).unwrap().at(&path).is_typed()
+        };
+        assert!(typed("v1", ".metadata.creationTimestamp"));
+        assert!(!typed("v1", ".status.at"));
+        assert!(typed("v1beta1", ".status.at"));
+        assert_eq!(crd.shape("v2"), None);
     }
 
     /// A stored CRD is the apiserver's only while its uid and generation
@@ -217,6 +240,12 @@ mod tests {
         assert_eq!(stored(&path), Some(read));
         // The form an older nuke wrote, or anything else, is no CRD.
         cache::write_atomic(&path, b"\"forbidden\"").unwrap();
+        assert_eq!(stored(&path), None);
+        cache::write_atomic(
+            &path,
+            br#"{"uid": "u", "generation": 2, "versions": {"v1": []}}"#,
+        )
+        .unwrap();
         assert_eq!(stored(&path), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

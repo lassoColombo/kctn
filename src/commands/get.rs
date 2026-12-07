@@ -23,8 +23,8 @@ use nu_protocol::{
 };
 use serde_json::Value as Json;
 
-use crate::columns::schema::{self, Shape};
 use crate::columns::crd::{self, Crd};
+use crate::columns::schema::{self, Shape, Shapes};
 use crate::columns::table::{self, Table};
 use crate::columns::{Columns, OutputFormat, builtin, self_describing};
 use crate::completions::{
@@ -245,27 +245,32 @@ async fn fetch(client: &Client, entry: &ResourceEntry, q: &Query<'_>) -> kube::R
     Table::from_response(json).map_err(kube::Error::SerdeError)
 }
 
-/// The Table of `entry` and, unless the rows are the raw objects, the CRD
-/// of a custom resource, read alongside.
+/// The Table of `entry` and the CRD of a custom resource, read alongside.
 async fn fetch_with_crd(
     client: &Client,
     entry: &ResourceEntry,
     q: &Query<'_>,
-    format: OutputFormat,
 ) -> kube::Result<(Table, Option<Crd>)> {
-    let crd = async {
-        match format {
-            OutputFormat::Full => None,
-            _ => read_crd(client, entry, q).await,
-        }
-    };
-    let (table, crd) = futures::join!(fetch(client, entry, q), crd);
+    let (table, crd) = futures::join!(fetch(client, entry, q), read_crd(client, entry, q));
     Ok((table?, crd))
+}
+
+/// The schema's shape of `entry`'s kind: its CRD's, when nuke may read
+/// one, else the one the apiserver publishes for its group-version.
+fn shape<'a>(
+    entry: &ResourceEntry,
+    crd: Option<&'a Crd>,
+    published: Option<&'a Shapes>,
+) -> Option<&'a Shape> {
+    match crd {
+        Some(crd) => crd.shape(&entry.version),
+        None => published?.kind(&entry.kind),
+    }
 }
 
 /// The CRD of `entry`, when it is a custom resource nuke may read. A
 /// failure to read it is not a failure to get: the rows read the
-/// apiserver's cells, with a note.
+/// apiserver's cells and the published schema, with a note.
 async fn read_crd(client: &Client, entry: &ResourceEntry, q: &Query<'_>) -> Option<Crd> {
     if builtin::find(&entry.group, &entry.version, &entry.plural).is_some() {
         return None;
@@ -292,12 +297,14 @@ async fn get_one_type(client: Client, entry: &ResourceEntry, q: &Query<'_>) -> R
     let format = q
         .format
         .unwrap_or(OutputFormat::default_for(q.name.is_some()));
-    let (fetched, shapes) = futures::join!(
-        fetch_with_crd(&client, entry, q, format),
-        crate::commands::shapes(q.env, &client, q.config, &entry.group, &entry.version),
-    );
-    let (table, crd) = fetched?;
-    let shape = shapes.as_ref().and_then(|shapes| shapes.kind(&entry.kind));
+    let (table, crd) = fetch_with_crd(&client, entry, q).await?;
+    let published = match crd {
+        Some(_) => None,
+        None => {
+            crate::commands::shapes(q.env, &client, q.config, &entry.group, &entry.version).await
+        }
+    };
+    let shape = shape(entry, crd.as_ref(), published.as_ref());
     let rows = rows(entry, table, crd.as_ref(), shape, format, q);
     match &q.name {
         Some(name) => rows.into_iter().next().ok_or_else(|| {
@@ -316,22 +323,26 @@ async fn get_one_type(client: Client, entry: &ResourceEntry, q: &Query<'_>) -> R
 /// one table.
 async fn get_category(client: Client, entries: &[&ResourceEntry], q: &Query<'_>) -> Result<Value> {
     let format = q.format.unwrap_or(OutputFormat::Compact);
-    // One schema per group-version, whatever number of its types is listed.
-    let group_versions: BTreeSet<(&str, &str)> = entries
-        .iter()
-        .map(|e| (e.group.as_str(), e.version.as_str()))
-        .collect();
-    let schemas =
-        join_all(group_versions.iter().map(|(group, version)| {
-            crate::commands::shapes(q.env, &client, q.config, group, version)
-        }));
     let lists = join_all(
         entries
             .iter()
-            .map(|entry| fetch_with_crd(&client, entry, q, format)),
-    );
-    let (schemas, lists) = futures::join!(schemas, lists);
-    let schemas: BTreeMap<_, _> = group_versions.into_iter().zip(schemas).collect();
+            .map(|entry| fetch_with_crd(&client, entry, q)),
+    )
+    .await;
+    // One published schema per group-version listed without a CRD, whatever
+    // number of its types.
+    let group_versions: BTreeSet<(&str, &str)> = entries
+        .iter()
+        .zip(&lists)
+        .filter(|(_, list)| matches!(list, Ok((_, None))))
+        .map(|(e, _)| (e.group.as_str(), e.version.as_str()))
+        .collect();
+    let published =
+        join_all(group_versions.iter().map(|(group, version)| {
+            crate::commands::shapes(q.env, &client, q.config, group, version)
+        }))
+        .await;
+    let published: BTreeMap<_, _> = group_versions.into_iter().zip(published).collect();
 
     let mut record = Record::new();
     for (entry, result) in entries.iter().zip(lists) {
@@ -348,9 +359,10 @@ async fn get_category(client: Client, entries: &[&ResourceEntry], q: &Query<'_>)
                 return Err(anyhow::Error::new(e).context(format!("listing {}", entry.plural)));
             }
         };
-        let shape = schemas
+        let published = published
             .get(&(entry.group.as_str(), entry.version.as_str()))
-            .and_then(|shapes| shapes.as_ref()?.kind(&entry.kind));
+            .and_then(Option::as_ref);
+        let shape = shape(entry, crd.as_ref(), published);
         let rows = rows(entry, table, crd.as_ref(), shape, format, q);
         record.push(category_key(entries, entry), Value::list(rows, q.span));
     }

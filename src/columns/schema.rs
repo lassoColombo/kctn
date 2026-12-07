@@ -237,6 +237,45 @@ pub fn compile(doc: &Json, group: &str, version: &str) -> Shapes {
     Shapes(shapes)
 }
 
+/// The shape of a custom resource's version, from its CRD's
+/// `openAPIV3Schema`: the shape the apiserver's published document gives
+/// the kind, which is that schema with `metadata` an `ObjectMeta`, an
+/// embedded resource's included, read without waiting for the document to
+/// catch up with a change to the CRD.
+pub fn of_crd(schema: &Json) -> Shape {
+    let schemas = serde_json::Map::new();
+    let mut compiler = Compiler {
+        schemas: &schemas,
+        open: Vec::new(),
+    };
+    let (mut fields, rest) = match compiler.shape(schema) {
+        Some(Shape::Object { fields, rest }) => (fields, rest),
+        _ => (BTreeMap::new(), None),
+    };
+    fields.insert("metadata".into(), object_meta());
+    Shape::Object { fields, rest }
+}
+
+/// The shape of an `ObjectMeta`, which a CRD's schema leaves an untyped
+/// object: its timestamps, and the time of each managed-fields entry.
+fn object_meta() -> Shape {
+    let object = |fields: Vec<(&str, Shape)>| Shape::Object {
+        fields: fields
+            .into_iter()
+            .map(|(name, shape)| (name.to_string(), shape))
+            .collect(),
+        rest: None,
+    };
+    object(vec![
+        ("creationTimestamp", Shape::Date),
+        ("deletionTimestamp", Shape::Date),
+        (
+            "managedFields",
+            Shape::List(Box::new(object(vec![("time", Shape::Date)]))),
+        ),
+    ])
+}
+
 struct Compiler<'a> {
     schemas: &'a serde_json::Map<String, Json>,
     /// The referenced schemas being compiled, outermost first: a schema
@@ -282,6 +321,12 @@ impl<'a> Compiler<'a> {
             if let Some(shape) = self.shape(property) {
                 fields.insert(name.clone(), shape);
             }
+        }
+        // A resource embedded in a CRD's schema (a template) has the
+        // `ObjectMeta` its schema leaves untyped, as the published document
+        // gives it one.
+        if schema.get("x-kubernetes-embedded-resource") == Some(&Json::Bool(true)) {
+            fields.insert("metadata".into(), object_meta());
         }
         // `additionalProperties: true` is no schema.
         let rest = schema
@@ -581,6 +626,143 @@ mod tests {
         ] {
             assert!(!leaf(path).is_typed(), "{path}");
         }
+    }
+
+    /// A CRD's schema compiles to its kind's shape: `metadata` an
+    /// `ObjectMeta`, an embedded resource's too, whatever else is typed.
+    #[test]
+    fn a_crd_schema_compiles_with_object_meta() {
+        let schema = json!({"type": "object", "properties": {
+            "metadata": {"type": "object"},
+            "spec": {"type": "object", "properties": {
+                "size": {"x-kubernetes-int-or-string": true, "pattern": QUANTITY_PATTERN},
+                "template": {"type": "object", "x-kubernetes-embedded-resource": true, "x-kubernetes-preserve-unknown-fields": true}
+            }},
+            "status": {"type": "object", "properties": {"at": {"type": "string", "format": "date-time"}}}
+        }});
+        let expected: Shape = serde_json::from_value(json!({"object": {"fields": {
+            "spec": {"object": {"fields": {"size": "quantity", "template": {"object": {"fields": {}}}}}},
+            "status": {"object": {"fields": {"at": "date"}}}
+        }}}))
+        .unwrap();
+        let with_metadata = |mut shape: Shape, at: &[&str]| {
+            let mut node = &mut shape;
+            for step in at {
+                let Shape::Object { fields, .. } = node else {
+                    unreachable!()
+                };
+                node = fields.get_mut(*step).unwrap();
+            }
+            let Shape::Object { fields, .. } = node else {
+                unreachable!()
+            };
+            fields.insert("metadata".into(), object_meta());
+            shape
+        };
+        let expected = with_metadata(with_metadata(expected, &[]), &["spec", "template"]);
+        assert_eq!(of_crd(&schema), expected);
+        // A schema with nothing typed, or none at all, still has metadata.
+        let bare = with_metadata(serde_json::from_value(json!({"object": {}})).unwrap(), &[]);
+        assert_eq!(of_crd(&json!({"type": "object"})), bare);
+        assert_eq!(of_crd(&Json::Null), bare);
+    }
+
+    /// Every kind of every group-version the corpus' apiserver published,
+    /// built-in or custom, has the `ObjectMeta` [`of_crd`] gives a custom
+    /// resource: the constant is that apiserver's.
+    #[test]
+    fn every_published_kind_has_the_object_meta_of_a_crd() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/schemas");
+        let mut kinds = 0;
+        for group in std::fs::read_dir(root).unwrap() {
+            for file in std::fs::read_dir(group.unwrap().path()).unwrap() {
+                let path = file.unwrap().path();
+                let shapes: Shapes =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                for (kind, shape) in shapes.0 {
+                    let Shape::Object { fields, .. } = shape else {
+                        panic!("{} {kind}: not an object", path.display());
+                    };
+                    assert_eq!(
+                        fields.get("metadata"),
+                        Some(&object_meta()),
+                        "{} {kind}",
+                        path.display()
+                    );
+                    kinds += 1;
+                }
+            }
+        }
+        assert!(kinds > 100, "{kinds} kinds");
+    }
+
+    /// The apiserver publishes a custom resource's schema as its CRD
+    /// declares it, `metadata` an `ObjectMeta`: every CRD on the cluster
+    /// compiles from its own schema ([`of_crd`]) to the shape its kind has
+    /// in the published document.
+    ///
+    /// ```text
+    /// NUKE_CAPTURE_CONTEXT=kind-bench-k8s04 cargo test schema::tests::crds_compile_as_published -- --ignored
+    /// ```
+    #[test]
+    #[ignore]
+    fn crds_compile_as_published() {
+        let context =
+            std::env::var("NUKE_CAPTURE_CONTEXT").expect("NUKE_CAPTURE_CONTEXT=<context>");
+        assert!(
+            context.starts_with("kind-"),
+            "refusing to read {context}: not a kind cluster"
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut checked, mut differ) = (0, Vec::new());
+        rt.block_on(async {
+            let options = kube::config::KubeConfigOptions {
+                context: Some(context),
+                ..Default::default()
+            };
+            let config = kube::Config::from_kubeconfig(&options).await.unwrap();
+            let client = Client::try_from(config).unwrap();
+            let request =
+                http::Request::get("/apis/apiextensions.k8s.io/v1/customresourcedefinitions")
+                    .body(Vec::new())
+                    .unwrap();
+            let mut crds: Json = client.request(request).await.unwrap();
+            let mut published: BTreeMap<(String, String), Shapes> = BTreeMap::new();
+            for crd in crate::values::take_items(&mut crds) {
+                let group = crd["spec"]["group"].as_str().unwrap().to_string();
+                let kind = crd["spec"]["names"]["kind"].as_str().unwrap();
+                for version in crd["spec"]["versions"].as_array().unwrap() {
+                    if version["served"] != true {
+                        continue;
+                    }
+                    let name = version["name"].as_str().unwrap().to_string();
+                    let key = (group.clone(), name.clone());
+                    if !published.contains_key(&key) {
+                        let Stored::Value(shapes) = fetch(&client, &group, &name).await.unwrap()
+                        else {
+                            panic!("{group}/{name}: no published schema");
+                        };
+                        published.insert(key.clone(), shapes);
+                    }
+                    let ours = of_crd(&version["schema"]["openAPIV3Schema"]);
+                    checked += 1;
+                    if published[&key].kind(kind) != Some(&ours) {
+                        differ.push(format!(
+                            "{group}/{name} {kind}:\n  published {}\n  compiled  {}",
+                            serde_json::to_string(&published[&key].kind(kind)).unwrap(),
+                            serde_json::to_string(&ours).unwrap()
+                        ));
+                    }
+                }
+            }
+        });
+        assert!(checked > 0, "no CRD on the cluster");
+        assert!(
+            differ.is_empty(),
+            "{} of {checked} kinds differ:\n{}",
+            differ.len(),
+            differ.join("\n")
+        );
     }
 
     /// Writes `tests/schemas/<group>/<version>.json`, the shapes of every
