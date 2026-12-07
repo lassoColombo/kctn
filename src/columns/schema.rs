@@ -12,6 +12,12 @@
 //! `<cache root>/schema/<cluster>/<group>/<version>.json` (`core` for the
 //! core group), for [`cache::TTL`].
 //!
+//! A custom resource's schema is its CRD's, which the document publishes
+//! with a delay after every change: nuke compiles it from the CRD instead
+//! ([`of_crd`]), and keeps it with the CRD's printer columns, checked on
+//! every call ([`super::crd`]). The document serves the rest: built-ins,
+//! aggregated APIs, and the CRDs nuke may not read.
+//!
 //! A shape types an object all the way down ([`value`]): a timestamp is a
 //! `date`; a quantity is typed by the key it sits under, since the schema
 //! knows no unit: `cpu` is an `int` of millicores, `memory`, `storage`,

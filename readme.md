@@ -113,14 +113,14 @@ Every row starts with `name`, `namespace` (for a namespaced resource) and ends i
 | Resource | Columns | How |
 | --- | --- | --- |
 | a built-in (`pods`, `deployments`, `nodes`, …) | kubectl's | nuke's own definitions, one JSONPath per column over the object, checked against the apiserver's printer by the test suite |
-| a custom resource | the CRD's `additionalPrinterColumns` | the same JSONPaths the apiserver prints from, read natively, so a list stays a list; a column the CRD computes with a CEL `expression` instead is the apiserver's cell; the CRD is fetched once and cached next to discovery |
+| a custom resource | the CRD's `additionalPrinterColumns` | the same JSONPaths the apiserver prints from, read natively, so a list stays a list; a column the CRD computes with a CEL `expression` instead is the apiserver's cell; the CRD is cached next to discovery and checked on every call (below) |
 | anything else (an aggregated API, a CRD you may not read) | the apiserver's Table columns | each cell parsed: `True`/`False` a `bool`, `<none>` nothing |
 
-Where kubectl falls back from one field to another, so does nuke: an Event's `lastSeen` is its series' last observation, else `lastTimestamp`, else `firstTimestamp`, else the new API's `eventTime`. A CRD's columns are read anew as soon as the apiserver's Table shows they changed. A field is read as the API stores it, never as kubectl prints it: a Service's `port` and `protocol` are lists of the ports' fields (and `ports`, in wide, the records), a PVC's `capacity` a `filesize`, a node's `internalIP` a list. The few cells kubectl computes from several fields with no single source (a pod's `status` and `restarts`, a node's `roles`), or prints as one `kind/name` or `k=v` text from a sub-object (an Event's `object`, a selector), are the apiserver's cells, parsed; the sub-object itself is in wide. A CRD that declares no printer columns shows only the identity columns, exactly as `kubectl get` shows only NAME and AGE for it: the object is still there under `-o full`.
+Where kubectl falls back from one field to another, so does nuke: an Event's `lastSeen` is its series' last observation, else `lastTimestamp`, else `firstTimestamp`, else the new API's `eventTime`. A CRD's columns follow it exactly: alongside every list, nuke asks for the CRD's metadata alone and reads the CRD again when its generation has moved, so an operator upgrade that changes a column shows at the next call. A field is read as the API stores it, never as kubectl prints it: a Service's `port` and `protocol` are lists of the ports' fields (and `ports`, in wide, the records), a PVC's `capacity` a `filesize`, a node's `internalIP` a list. The few cells kubectl computes from several fields with no single source (a pod's `status` and `restarts`, a node's `roles`), or prints as one `kind/name` or `k=v` text from a sub-object (an Event's `object`, a selector), are the apiserver's cells, parsed; the sub-object itself is in wide. A CRD that declares no printer columns shows only the identity columns, exactly as `kubectl get` shows only NAME and AGE for it: the object is still there under `-o full`.
 
 #### Types come from the cluster's schema
 
-The apiserver publishes the OpenAPI schema of everything it serves, custom resources included. Nuke reads the schema of a resource's group-version the first time it is asked for, keeps the fields that are timestamps or quantities next to discovery for the same 6 hours, and types every object with it — the whole of `full`, and whatever a `compact` or `wide` column reaches (a ResourceQuota's `hard` and `used`, a CRD's `string` column over a timestamp):
+Every resource has a schema: a custom resource's is in its CRD, which nuke already reads and checks on every call, and the apiserver publishes the OpenAPI schema of everything else it serves. Nuke keeps the fields that are timestamps or quantities — a CRD's with its columns, a published schema next to discovery for the same 6 hours — and types every object with them — the whole of `full`, and whatever a `compact` or `wide` column reaches (a ResourceQuota's `hard` and `used`, a CRD's `string` column over a timestamp):
 
 ```nu
 nuke get po -n kube-system -o full
@@ -145,7 +145,7 @@ nuke get po -n kube-system -o full
 
 - A quantity has no unit in the schema, so its key decides: `cpu` is millicores; `memory`, `storage`, `ephemeral-storage` and `hugepages-*` are a `filesize`, behind a quota's `requests.`/`limits.` prefix too. Any other quantity (a count of `pods`, an extended resource like `nvidia.com/gpu`) stays as the apiserver wrote it.
 - Durations stay as they are: no schema marks one.
-- Everything else is the JSON's own shape, and so is every object of a cluster that serves no schema for the resource, or one you may not read.
+- Everything else is the JSON's own shape, and so is every object of a cluster that serves no schema for the resource, or one you may not read. A field added to a CRD is typed at the next call; a CRD you may not read is typed by the published schema instead.
 - For the object exactly as the apiserver wrote it — to pipe into `to yaml`, say — use `nuke http-get`.
 
 ### Resource lookup
@@ -251,7 +251,7 @@ Which files those names are read from is resolved per call, from the live enviro
 | Variable | Effect |
 | --- | --- |
 | `KUBECONFIG` | path list of kubeconfigs (`:`-separated on unix), merged left to right — first value wins; a relative path is relative to the shell's current directory and listed files that do not exist are skipped, like kubectl; unset ⇒ `$HOME/.kube/config` |
-| `XDG_CACHE_HOME` | where nuke keeps each cluster's discovery (`nuke/discovery`), the printer columns of the CRDs it has read (`nuke/columns`) and the typed fields of the schemas it has read (`nuke/schema`); unset ⇒ `$HOME/.cache` |
+| `XDG_CACHE_HOME` | where nuke keeps each cluster's discovery (`nuke/discovery`), the printer columns and typed fields of the CRDs it has read (`nuke/crd`) and the typed fields of the published schemas it has read (`nuke/schema`); unset ⇒ `$HOME/.cache` |
 
 Reading the kubeconfig on every call rather than at plugin startup is what keeps `$env.KUBECONFIG = ...` in your shell meaningful — the plugin process outlives the assignment, its own environment does not.
 
