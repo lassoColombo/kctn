@@ -65,24 +65,15 @@ impl KubeEnv {
     pub fn read_kubeconfig(&self) -> Result<Kubeconfig> {
         let paths = self.kubeconfig_paths();
         if paths.is_empty() {
-            let path = self
-                .home()
-                .map(|h| h.join(".kube").join("config"))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "cannot locate a kubeconfig: neither KUBECONFIG nor HOME is set"
-                    )
-                })?;
-            return Ok(Kubeconfig::read_from(path)?);
+            anyhow::bail!("cannot locate a kubeconfig: neither KUBECONFIG nor HOME is set");
         }
-
         let existing: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
         if existing.is_empty() {
             let list = paths
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>();
-            anyhow::bail!("none of the files in KUBECONFIG exist: {}", list.join(", "));
+            anyhow::bail!("no kubeconfig file exists: {}", list.join(", "));
         }
         let mut merged = Kubeconfig::default();
         for path in existing {
@@ -111,11 +102,7 @@ impl KubeEnv {
     /// (`None` for one that does not exist): a connection made from them
     /// stands while these hold ([`crate::plugin::NukePlugin::connect`]).
     pub fn kubeconfig_files(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
-        let mut paths = self.kubeconfig_paths();
-        if paths.is_empty() {
-            paths.extend(self.home().map(|h| h.join(".kube").join("config")));
-        }
-        paths
+        self.kubeconfig_paths()
             .into_iter()
             .map(|path| {
                 let modified = path.metadata().and_then(|m| m.modified()).ok();
@@ -141,10 +128,12 @@ impl KubeEnv {
             .map(|root| crate::discovery::file(&root, cluster_url))
     }
 
-    /// The `KUBECONFIG` entries, a relative one joined onto the engine's
-    /// current directory.
+    /// The kubeconfig files to read: the `KUBECONFIG` entries, a relative
+    /// one joined onto the engine's current directory; else
+    /// `$HOME/.kube/config`; else none.
     fn kubeconfig_paths(&self) -> Vec<PathBuf> {
-        self.kubeconfig
+        let listed: Vec<PathBuf> = self
+            .kubeconfig
             .iter()
             .flat_map(|value| std::env::split_paths(value).collect::<Vec<_>>())
             .filter(|path| !path.as_os_str().is_empty())
@@ -152,7 +141,15 @@ impl KubeEnv {
                 Some(cwd) => cwd.join(path),
                 None => path,
             })
-            .collect()
+            .collect();
+        match listed.is_empty() {
+            true => self
+                .home()
+                .map(|h| h.join(".kube").join("config"))
+                .into_iter()
+                .collect(),
+            false => listed,
+        }
     }
 
     /// The engine's `HOME`, which decides the default kubeconfig and cache
@@ -231,6 +228,12 @@ mod tests {
             ..KubeEnv::default()
         };
         assert_eq!(env.cache_root(), Some(PathBuf::from("/h/.cache/nuke")));
+        // Without KUBECONFIG, the default file is what is read and watched.
+        assert_eq!(env.kubeconfig_paths(), [PathBuf::from("/h/.kube/config")]);
+        assert_eq!(
+            env.read_kubeconfig().unwrap_err().to_string(),
+            "no kubeconfig file exists: /h/.kube/config"
+        );
         let env = KubeEnv {
             xdg_cache_home: Some("/x".into()),
             ..env

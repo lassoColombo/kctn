@@ -407,8 +407,10 @@ impl Columns {
                         Ok(paths) => Read::Path {
                             paths: paths
                                 .into_iter()
-                                .map(|p| (leaf(&p), p))
-                                .map(|(leaf, p)| (p, leaf))
+                                .map(|p| {
+                                    let leaf = leaf(&p);
+                                    (p, leaf)
+                                })
                                 .collect(),
                             ty: *ty,
                             agg: *agg,

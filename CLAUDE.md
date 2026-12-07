@@ -69,7 +69,7 @@ The tests in `src/columns/tests/`, all over every fixture object:
 
 ## Architecture
 
-This is a [Nushell plugin](https://www.nushell.sh/contributor-book/plugins.html) (`nu-plugin 0.116`) that provides native Kubernetes integration. It communicates with Nushell over MsgPack and returns structured `Value` types — not text.
+This is a [Nushell plugin](https://www.nushell.sh/contributor-book/plugins.html) (`nu-plugin 0.117`) that provides native Kubernetes integration. It communicates with Nushell over MsgPack and returns structured `Value` types — not text.
 
 ### Entry points
 

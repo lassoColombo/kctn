@@ -79,17 +79,6 @@ pub fn json_i64<const N: usize>(root: &Json, path: &[&str; N]) -> Option<i64> {
     json_at(root, path).and_then(|v| v.as_i64())
 }
 
-/// The boolean at `path`, or `None` when absent or not a boolean. A field
-/// the API defaults supplies its default:
-///
-/// ```rust
-/// json_bool(data, &["spec", "paused"]).unwrap_or(false)
-/// json_bool(data, &["spec", "attachRequired"]).unwrap_or(true)
-/// ```
-pub fn json_bool<const N: usize>(root: &Json, path: &[&str; N]) -> Option<bool> {
-    json_at(root, path).and_then(|v| v.as_bool())
-}
-
 /// A list response's `items`, taken out of it; empty when absent, null or
 /// not an array (an empty list may carry `items: null`).
 pub fn take_items(list: &mut Json) -> Vec<Json> {
@@ -174,15 +163,21 @@ pub fn parse_cpu(s: &str) -> Option<i64> {
     parse_quantity(s).map(|quantity| quantity.scaled(3))
 }
 
-/// Parse a Kubernetes / Go duration string ("8760h", "15m", "1h30m");
-/// `None` for an empty or unparseable string.
+/// Parse a Go `time.Duration` string (`"8760h"`, `"15m"`, `"1h30m"`,
+/// `"500ms"`, `"2h0m0s"`), the format cert-manager and others use; `None`
+/// for an empty or unparseable string.
 ///
-/// Supports the Go `time.Duration` format used by cert-manager and others:
-/// hours (`h`), minutes (`m`), seconds (`s`), milliseconds (`ms`),
-/// microseconds (`us`/`µs`), nanoseconds (`ns`), plus Prometheus' days (`d`),
-/// weeks (`w`) and years (`y`, 365 days).
+/// A sequence of decimal numbers, each with a unit: Go's `ns`, `us`/`µs`,
+/// `ms`, `s`, `m`, `h`, plus the `d`, `w` and `y` (365 days) of Prometheus
+/// durations, a strict superset of Go's. A leading `-` negates the whole
+/// duration and a leading `+` is allowed, at most one sign, as in Go.
 pub fn parse_duration(s: &str) -> Option<Duration> {
-    duration_to_nanos(s).map(Duration)
+    let s = s.trim();
+    let nanos = match s.strip_prefix('-') {
+        Some(magnitude) => unsigned_nanos(magnitude)?.checked_neg()?,
+        None => unsigned_nanos(s.strip_prefix('+').unwrap_or(s))?,
+    };
+    Some(Duration(nanos))
 }
 
 /// The timestamp at `path`, or `None` when absent or unparseable.
@@ -321,26 +316,23 @@ fn number(s: &str) -> Option<Quantity> {
     Some(quantity)
 }
 
-/// Parse a Go `time.Duration` string into nanoseconds.
-///
-/// The format is a sequence of decimal numbers each with a unit suffix:
-/// `"1h30m"`, `"500ms"`, `"2h0m0s"`, `"8760h"`.
-///
-/// Recognised units: `ns`, `us`/`µs`, `ms`, `s`, `m`, `h`, plus the `d`,
-/// `w` and `y` (365 days) of Prometheus durations — a strict superset of
-/// Go's; a leading `-` negates the whole duration and a leading `+` is
-/// allowed, as in Go.
-fn duration_to_nanos(s: &str) -> Option<i64> {
-    // At most one sign, as in Go: `--1h` is no duration.
-    let s = s.trim();
-    match s.strip_prefix('-') {
-        Some(magnitude) => unsigned_nanos(magnitude)?.checked_neg(),
-        None => unsigned_nanos(s.strip_prefix('+').unwrap_or(s)),
-    }
-}
+/// The units of a duration and their nanoseconds, a unit before any it
+/// starts with (`ms` before `m`).
+const DURATION_UNITS: &[(&str, i64)] = &[
+    ("ns", 1),
+    ("us", 1_000),
+    ("µs", 1_000),
+    ("ms", 1_000_000),
+    ("s", 1_000_000_000),
+    ("m", 60_000_000_000),
+    ("h", 3_600_000_000_000),
+    ("d", 86_400_000_000_000),
+    ("w", 604_800_000_000_000),
+    ("y", 31_536_000_000_000_000),
+];
 
-/// [`duration_to_nanos`] without its sign; `None` when the total does not
-/// fit an `i64`, as Go rejects an overflowing duration.
+/// [`parse_duration`]'s nanoseconds, without its sign; `None` when the
+/// total does not fit an `i64`, as Go rejects an overflowing duration.
 fn unsigned_nanos(s: &str) -> Option<i64> {
     // Go accepts a bare zero without a unit.
     if s == "0" {
@@ -363,35 +355,15 @@ fn unsigned_nanos(s: &str) -> Option<i64> {
         let num: f64 = remaining[..num_end].parse().ok()?;
         remaining = &remaining[num_end..];
 
-        // Parse the unit suffix.
-        let (nanos_per_unit, unit_len) = if remaining.starts_with("ns") {
-            (1i64, 2)
-        } else if remaining.starts_with("us") || remaining.starts_with("µs") {
-            (1_000i64, if remaining.starts_with("µ") { 3 } else { 2 })
-        } else if remaining.starts_with("ms") {
-            (1_000_000i64, 2)
-        } else if remaining.starts_with('s') {
-            (1_000_000_000i64, 1)
-        } else if remaining.starts_with('m') {
-            (60_000_000_000i64, 1)
-        } else if remaining.starts_with('h') {
-            (3_600_000_000_000i64, 1)
-        } else if remaining.starts_with('d') {
-            (86_400_000_000_000i64, 1)
-        } else if remaining.starts_with('w') {
-            (604_800_000_000_000i64, 1)
-        } else if remaining.starts_with('y') {
-            (31_536_000_000_000_000i64, 1)
-        } else {
-            return None; // unknown unit
-        };
-
-        let nanos = num * nanos_per_unit as f64;
+        let (unit, nanos_per_unit) = DURATION_UNITS
+            .iter()
+            .find(|(unit, _)| remaining.starts_with(unit))?;
+        let nanos = num * *nanos_per_unit as f64;
         if nanos >= i64::MAX as f64 {
             return None;
         }
         total = total.checked_add(nanos as i64)?;
-        remaining = &remaining[unit_len..];
+        remaining = &remaining[unit.len()..];
     }
 
     Some(total)
@@ -444,7 +416,7 @@ fn str_map(node: Option<&Json>) -> StrMap<'_> {
 pub fn meta_owner(object: &Json) -> Option<String> {
     json_array(object, &["metadata", "ownerReferences"])
         .iter()
-        .find(|r| json_bool(r, &["controller"]).unwrap_or(false))
+        .find(|r| r["controller"] == true)
         .map(|r| {
             format!(
                 "{}/{}",
@@ -460,25 +432,26 @@ mod tests {
 
     #[test]
     fn durations() {
-        assert_eq!(duration_to_nanos("0"), Some(0));
-        assert_eq!(duration_to_nanos("1h30m"), Some(5_400_000_000_000));
-        assert_eq!(duration_to_nanos("500ms"), Some(500_000_000));
-        assert_eq!(duration_to_nanos("1.5s"), Some(1_500_000_000));
-        assert_eq!(duration_to_nanos("2µs"), Some(2_000));
-        assert_eq!(duration_to_nanos("-1h"), Some(-3_600_000_000_000));
-        assert_eq!(duration_to_nanos("+1s"), Some(1_000_000_000));
-        assert_eq!(duration_to_nanos("1d"), Some(86_400_000_000_000));
-        assert_eq!(duration_to_nanos("2w"), Some(1_209_600_000_000_000));
-        assert_eq!(duration_to_nanos("1y"), Some(31_536_000_000_000_000));
-        assert_eq!(duration_to_nanos("10"), None);
-        assert_eq!(duration_to_nanos("h"), None);
+        let nanos = |s: &str| parse_duration(s).map(|d| d.0);
+        assert_eq!(nanos("0"), Some(0));
+        assert_eq!(nanos("1h30m"), Some(5_400_000_000_000));
+        assert_eq!(nanos("500ms"), Some(500_000_000));
+        assert_eq!(nanos("1.5s"), Some(1_500_000_000));
+        assert_eq!(nanos("2µs"), Some(2_000));
+        assert_eq!(nanos("-1h"), Some(-3_600_000_000_000));
+        assert_eq!(nanos("+1s"), Some(1_000_000_000));
+        assert_eq!(nanos("1d"), Some(86_400_000_000_000));
+        assert_eq!(nanos("2w"), Some(1_209_600_000_000_000));
+        assert_eq!(nanos("1y"), Some(31_536_000_000_000_000));
+        assert_eq!(nanos("10"), None);
+        assert_eq!(nanos("h"), None);
         // One sign only, and a value that does not fit is not a duration.
-        assert_eq!(duration_to_nanos("--1h"), None);
-        assert_eq!(duration_to_nanos("+-1h"), None);
-        assert_eq!(duration_to_nanos("-+1h"), None);
-        assert_eq!(duration_to_nanos("300y"), None);
-        assert_eq!(duration_to_nanos("9999999999999h"), None);
-        assert_eq!(duration_to_nanos("292y"), Some(9_208_512_000_000_000_000));
+        assert_eq!(nanos("--1h"), None);
+        assert_eq!(nanos("+-1h"), None);
+        assert_eq!(nanos("-+1h"), None);
+        assert_eq!(nanos("300y"), None);
+        assert_eq!(nanos("9999999999999h"), None);
+        assert_eq!(nanos("292y"), Some(9_208_512_000_000_000_000));
         let span = Span::test_data();
         assert_eq!(
             parse_duration("-1s").into_value(span),
