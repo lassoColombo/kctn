@@ -98,7 +98,10 @@ fn a_list_follows_its_path_not_the_object() {
     );
     let span = Span::test_data();
     let strings = |items: &[&str]| {
-        Value::list(items.iter().map(|s| Value::string(*s, span)).collect(), span)
+        Value::list(
+            items.iter().map(|s| Value::string(*s, span)).collect(),
+            span,
+        )
     };
     for ports in [
         json!([{"names": ["a", "b"], "limits": {"x": 1, "y": 2}}]),

@@ -160,7 +160,10 @@ fn a_group_may_be_a_prefix() {
     assert_eq!(group("storageclasses.k8s.io"), None);
     // A version names its group exactly.
     assert_eq!(group("storageclasses.v1.storage"), None);
-    assert_eq!(group("statefulsets.v1beta1.apps.kruise.io"), Some("apps.kruise.io"));
+    assert_eq!(
+        group("statefulsets.v1beta1.apps.kruise.io"),
+        Some("apps.kruise.io")
+    );
 }
 
 fn with_shorts(mut e: ResourceEntry, singular: &str, shorts: &[&str]) -> ResourceEntry {
