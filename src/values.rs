@@ -156,11 +156,13 @@ pub fn parse_date(s: &str) -> Option<Date> {
 }
 
 /// Parse a Kubernetes memory quantity (`"256Mi"`, `"1Gi"`, `"512k"`, `"2G"`,
-/// `"1000m"`) to a filesize in whole bytes, a sub-byte remainder rounding
-/// down; `None` for an empty or unparseable string. A quantity beyond `i64`
-/// saturates.
+/// `"1000m"`) to a filesize in whole bytes; `None` for an empty or
+/// unparseable string. A quantity beyond `i64` saturates.
+///
+/// A fraction of a byte rounds **up**, as `Quantity.Value()` does: `128m`,
+/// the classic typo for `128Mi`, is 1 byte, not 0.
 pub fn parse_memory(s: &str) -> Option<Filesize> {
-    parse_quantity(s).map(|quantity| Filesize::new(quantity.scaled(0, Round::Down)))
+    parse_quantity(s).map(|quantity| Filesize::new(quantity.scaled(0)))
 }
 
 /// Parse a Kubernetes CPU quantity (`"500m"`, `"2"`, `"0.5"`, `"100u"`,
@@ -169,7 +171,7 @@ pub fn parse_memory(s: &str) -> Option<Filesize> {
 /// A fraction of a millicore rounds **up**, as `Quantity.MilliValue()` does
 /// (and so `kubectl top`): `999999n` is 1 millicore, not 0.
 pub fn parse_cpu(s: &str) -> Option<i64> {
-    parse_quantity(s).map(|quantity| quantity.scaled(3, Round::Up))
+    parse_quantity(s).map(|quantity| quantity.scaled(3))
 }
 
 /// Parse a Kubernetes / Go duration string ("8760h", "15m", "1h30m");
@@ -217,28 +219,19 @@ struct Quantity {
     exp10: i32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Round {
-    Down,
-    Up,
-}
-
 impl Quantity {
-    /// The value times `10^shift` as a whole number, the remainder rounded
-    /// as asked; a value beyond `i64` saturates.
-    fn scaled(self, shift: i32, round: Round) -> i64 {
+    /// The value times `10^shift` as a whole number, a remainder rounded up
+    /// as Kubernetes' `ScaledValue` does; a value beyond `i64` saturates.
+    fn scaled(self, shift: i32) -> i64 {
         let exp = self.exp10.saturating_add(shift);
         let power = 10u128.checked_pow(exp.unsigned_abs());
         let whole = match (exp >= 0, power) {
             (true, Some(power)) => self.mantissa.saturating_mul(power),
             (true, None) if self.mantissa == 0 => 0,
             (true, None) => u128::MAX,
-            (false, Some(power)) => {
-                let up = round == Round::Up && !self.mantissa.is_multiple_of(power);
-                self.mantissa / power + u128::from(up)
-            }
+            (false, Some(power)) => self.mantissa.div_ceil(power),
             // Smaller than any power of ten a u128 holds: a remainder only.
-            (false, None) => u128::from(round == Round::Up && self.mantissa != 0),
+            (false, None) => u128::from(self.mantissa != 0),
         };
         i64::try_from(whole).unwrap_or(i64::MAX)
     }
@@ -514,7 +507,7 @@ mod tests {
         assert_eq!(parse_memory("0.1G").map(|f| f.get()), Some(100_000_000));
         assert_eq!(
             parse_memory("7.999999999Ei").map(|f| f.get()),
-            Some(9_223_372_035_701_854_303)
+            Some(9_223_372_035_701_854_304)
         );
         assert_eq!(
             parse_memory("9007199254740993").map(|f| f.get()),
@@ -527,13 +520,15 @@ mod tests {
             Some(2_000_000_000_000_000_000)
         );
         assert_eq!(parse_memory(".5Ki").map(|f| f.get()), Some(512));
+        // A fraction of a byte is a byte, as `Quantity.Value()` rounds.
         assert_eq!(parse_memory("1000m").map(|f| f.get()), Some(1));
-        assert_eq!(parse_memory("1500m").map(|f| f.get()), Some(1));
+        assert_eq!(parse_memory("1500m").map(|f| f.get()), Some(2));
+        assert_eq!(parse_memory("128m").map(|f| f.get()), Some(1));
         // Beyond an i64 saturates, however far.
         assert_eq!(parse_memory("16Ei").map(|f| f.get()), Some(i64::MAX));
         assert_eq!(parse_memory("1e99").map(|f| f.get()), Some(i64::MAX));
         assert_eq!(parse_memory("0e99").map(|f| f.get()), Some(0));
-        assert_eq!(parse_memory("1e-99").map(|f| f.get()), Some(0));
+        assert_eq!(parse_memory("1e-99").map(|f| f.get()), Some(1));
         for bad in [
             "-1", "1.2.3", "Ki", ".", "e3", "1e", "1 Ki x", "inf", "0x10",
         ] {
