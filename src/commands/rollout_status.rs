@@ -133,7 +133,7 @@ async fn run_rollout_status(
         .resolve(&resource)
         .ok_or_else(|| anyhow::anyhow!("unknown resource type: '{resource}'"))?;
     // Refuse unsupported kinds before paying for the request.
-    let kind: Kind = entry.kind.parse()?;
+    let kind = Kind::of(&entry.group, &entry.kind)?;
     let path = format!("{}/{name}", entry.url_path(Some(&namespace)));
     let obj = crate::commands::get_json(&client, &path).await?;
     let rollout = rollout::check(kind, &obj)?;

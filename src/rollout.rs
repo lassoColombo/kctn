@@ -17,21 +17,20 @@ pub enum Kind {
     StatefulSet,
 }
 
-impl std::str::FromStr for Kind {
-    type Err = anyhow::Error;
-
-    /// From discovery's kind, as `nuke rollout status` resolves it.
-    fn from_str(kind: &str) -> Result<Self> {
-        match kind {
-            "Deployment" => Ok(Kind::Deployment),
-            "DaemonSet" => Ok(Kind::DaemonSet),
-            "StatefulSet" => Ok(Kind::StatefulSet),
-            other => anyhow::bail!("rollout status is not supported for kind '{other}'"),
+impl Kind {
+    /// The workload of `group` and `kind`, as discovery resolved it. kubectl
+    /// matches the group too: OpenKruise's `StatefulSet.apps.kruise.io` is
+    /// no `apps` StatefulSet, and has no viewer.
+    pub fn of(group: &str, kind: &str) -> Result<Self> {
+        match (group, kind) {
+            ("apps", "Deployment") => Ok(Kind::Deployment),
+            ("apps", "DaemonSet") => Ok(Kind::DaemonSet),
+            ("apps", "StatefulSet") => Ok(Kind::StatefulSet),
+            ("", kind) => anyhow::bail!("rollout status is not supported for {kind}"),
+            (group, kind) => anyhow::bail!("rollout status is not supported for {kind}.{group}"),
         }
     }
-}
 
-impl Kind {
     /// The API kind name.
     pub fn name(self) -> &'static str {
         match self {
@@ -56,27 +55,27 @@ pub struct Rollout {
     pub strategy: String,
 }
 
-/// Evaluate `obj`, a workload of `kind`.
-pub fn evaluate(kind: Kind, obj: &Json) -> Rollout {
-    match kind {
-        Kind::Deployment => deployment(obj),
-        Kind::DaemonSet => daemonset(obj),
-        Kind::StatefulSet => statefulset(obj),
-    }
-}
-
-/// `nuke rollout status`: [`evaluate`], refusing what kubectl's viewers
-/// refuse: a DaemonSet or StatefulSet not on the RollingUpdate strategy.
+/// kubectl's verdict on `obj`, a workload of `kind`. A DaemonSet or a
+/// StatefulSet not on the RollingUpdate strategy is refused before its
+/// status is read, as kubectl's viewers refuse it.
 pub fn check(kind: Kind, obj: &Json) -> Result<Rollout> {
-    let rollout = evaluate(kind, obj);
-    if kind != Kind::Deployment && rollout.strategy != "RollingUpdate" {
+    let strategy = match kind {
+        Kind::Deployment => json_str(obj, &["spec", "strategy", "type"]),
+        Kind::DaemonSet | Kind::StatefulSet => json_str(obj, &["spec", "updateStrategy", "type"]),
+    }
+    .unwrap_or("RollingUpdate")
+    .to_string();
+    if kind != Kind::Deployment && strategy != "RollingUpdate" {
         anyhow::bail!(
-            "{}: rollout status is only available for RollingUpdate strategy type, not {}",
+            "{}: rollout status is only available for RollingUpdate strategy type, not {strategy}",
             meta_name(obj),
-            rollout.strategy
         );
     }
-    Ok(rollout)
+    Ok(match kind {
+        Kind::Deployment => deployment(obj, strategy),
+        Kind::DaemonSet => daemonset(obj, strategy),
+        Kind::StatefulSet => statefulset(obj, strategy),
+    })
 }
 
 /// `metadata.generation` and `status.observedGeneration`, both defaulting to 0.
@@ -87,7 +86,7 @@ fn generations(obj: &Json) -> (i64, i64) {
     )
 }
 
-fn deployment(obj: &Json) -> Rollout {
+fn deployment(obj: &Json, strategy: String) -> Rollout {
     let name = meta_name(obj);
     let spec_replicas = json_i64(obj, &["spec", "replicas"]);
     let replicas = json_i64(obj, &["status", "replicas"]).unwrap_or(0);
@@ -148,13 +147,11 @@ fn deployment(obj: &Json) -> Rollout {
         message,
         ready: json_i64(obj, &["status", "readyReplicas"]).unwrap_or(0),
         desired: spec_replicas.unwrap_or(1),
-        strategy: json_str(obj, &["spec", "strategy", "type"])
-            .unwrap_or("RollingUpdate")
-            .to_string(),
+        strategy,
     }
 }
 
-fn daemonset(obj: &Json) -> Rollout {
+fn daemonset(obj: &Json, strategy: String) -> Rollout {
     let name = meta_name(obj);
     let desired = json_i64(obj, &["status", "desiredNumberScheduled"]).unwrap_or(0);
     let updated = json_i64(obj, &["status", "updatedNumberScheduled"]).unwrap_or(0);
@@ -194,23 +191,19 @@ fn daemonset(obj: &Json) -> Rollout {
         message,
         ready: json_i64(obj, &["status", "numberReady"]).unwrap_or(0),
         desired,
-        strategy: json_str(obj, &["spec", "updateStrategy", "type"])
-            .unwrap_or("RollingUpdate")
-            .to_string(),
+        strategy,
     }
 }
 
-fn statefulset(obj: &Json) -> Rollout {
+/// A StatefulSet on the RollingUpdate strategy, which [`check`] ensures.
+fn statefulset(obj: &Json, strategy: String) -> Rollout {
     let spec_replicas = json_i64(obj, &["spec", "replicas"]);
     let ready = json_i64(obj, &["status", "readyReplicas"]).unwrap_or(0);
     let updated = json_i64(obj, &["status", "updatedReplicas"]).unwrap_or(0);
     let current = json_i64(obj, &["status", "currentReplicas"]).unwrap_or(0);
     let current_revision = json_str(obj, &["status", "currentRevision"]).unwrap_or("");
     let update_revision = json_str(obj, &["status", "updateRevision"]).unwrap_or("");
-    let strategy = json_str(obj, &["spec", "updateStrategy", "type"]).unwrap_or("RollingUpdate");
-    // kubectl takes the partition branch only on the RollingUpdate strategy.
-    let rolling_update = json_at(obj, &["spec", "updateStrategy", "rollingUpdate"])
-        .filter(|_| strategy == "RollingUpdate");
+    let rolling_update = json_at(obj, &["spec", "updateStrategy", "rollingUpdate"]);
     let (generation, observed) = generations(obj);
 
     let (done, message) = if observed == 0 || generation > observed {
@@ -265,7 +258,7 @@ fn statefulset(obj: &Json) -> Rollout {
         message,
         ready,
         desired: spec_replicas.unwrap_or(1),
-        strategy: strategy.to_string(),
+        strategy,
     }
 }
 
@@ -280,7 +273,7 @@ mod tests {
             "spec": {"replicas": 3},
             "status": {"observedGeneration": 2, "replicas": 3, "updatedReplicas": 3, "availableReplicas": 3}});
         let verdict = |v: Json| {
-            let r = evaluate(Kind::Deployment, &v);
+            let r = check(Kind::Deployment, &v).unwrap();
             (r.done, r.failed, r.message)
         };
         let waiting = |message: &str| (false, false, message.to_string());
@@ -326,18 +319,37 @@ mod tests {
         // Not before the spec is observed, as kubectl reads it.
         v["metadata"]["generation"] = json!(3);
         assert!(!verdict(v).1);
-        assert!("ConfigMap".parse::<Kind>().is_err());
+    }
+
+    /// kubectl picks a viewer by group and kind: another group's
+    /// StatefulSet has none.
+    #[test]
+    fn only_the_apps_workloads_have_a_viewer() {
+        assert_eq!(Kind::of("apps", "StatefulSet").unwrap(), Kind::StatefulSet);
+        let refused = |group, kind| Kind::of(group, kind).unwrap_err().to_string();
+        assert_eq!(
+            refused("apps.kruise.io", "StatefulSet"),
+            "rollout status is not supported for StatefulSet.apps.kruise.io"
+        );
+        assert_eq!(
+            refused("", "ConfigMap"),
+            "rollout status is not supported for ConfigMap"
+        );
     }
 
     /// kubectl's viewers refuse a DaemonSet or StatefulSet that is not on
-    /// RollingUpdate; the evaluation itself does not.
+    /// RollingUpdate, whatever its status says; a Deployment has no such
+    /// rule. A partition left over from RollingUpdate is never read.
     #[test]
-    fn on_delete_is_refused_by_check_only() {
+    fn on_delete_is_refused() {
         let v = json!({"metadata": {"name": "d", "generation": 1},
-            "spec": {"updateStrategy": {"type": "OnDelete"}},
+            "spec": {"updateStrategy": {"type": "OnDelete", "rollingUpdate": {"partition": 2}}},
             "status": {"observedGeneration": 1}});
-        assert!(evaluate(Kind::DaemonSet, &v).done);
-        assert!(check(Kind::DaemonSet, &v).is_err());
+        assert_eq!(
+            check(Kind::DaemonSet, &v).err().unwrap().to_string(),
+            "d: rollout status is only available for RollingUpdate strategy type, not OnDelete"
+        );
+        assert!(check(Kind::StatefulSet, &v).is_err());
         assert!(check(Kind::Deployment, &v).is_ok());
     }
 
@@ -347,22 +359,12 @@ mod tests {
             "spec": {"replicas": 3, "updateStrategy": {"rollingUpdate": {"partition": 2}}},
             "status": {"observedGeneration": 1, "readyReplicas": 3, "updatedReplicas": 1, "currentReplicas": 2,
                        "currentRevision": "a", "updateRevision": "b"}});
-        let r = evaluate(Kind::StatefulSet, &v);
+        let r = check(Kind::StatefulSet, &v).unwrap();
         assert!(r.done);
+        assert_eq!(r.strategy, "RollingUpdate");
         assert_eq!(
             r.message,
             "partitioned roll out complete: 1 new pods have been updated"
-        );
-
-        // A partition left over on another strategy is not read: the
-        // revisions decide, as in kubectl's viewer.
-        let mut on_delete = v;
-        on_delete["spec"]["updateStrategy"]["type"] = json!("OnDelete");
-        let r = evaluate(Kind::StatefulSet, &on_delete);
-        assert!(!r.done);
-        assert_eq!(
-            r.message,
-            "waiting for statefulset rolling update to complete 1 pods at revision b"
         );
     }
 }
