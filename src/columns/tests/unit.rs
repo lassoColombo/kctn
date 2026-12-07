@@ -215,7 +215,6 @@ fn an_expression_column_reads_its_cell() {
         ("Hosts", "string", 0),
         ("Summary", "string", 0),
     ]);
-    assert!(!crate::columns::crd::stale(printer, &table));
     let columns = Columns::resolve(
         "example.io",
         "v1",

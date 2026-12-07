@@ -437,10 +437,20 @@ fn fixtures_are_well_formed() {
             "{}: a custom resource captured without its CRD's printer columns",
             gvr.key()
         );
-        // What `nuke get` takes for a CRD changed since its columns were stored.
+        // The apiserver prints Name, then the printer columns (Age when
+        // there are none): the oracle pairs them by name.
         if let Some(printer) = &fixture.printer_columns {
+            let significant = |names: Vec<&str>| -> Vec<String> {
+                names
+                    .into_iter()
+                    .filter(|n| !n.eq_ignore_ascii_case("name") && !n.eq_ignore_ascii_case("age"))
+                    .map(str::to_lowercase)
+                    .collect()
+            };
             assert!(
-                !crate::columns::crd::stale(printer, &fixture.columns),
+                fixture.columns.is_empty()
+                    || significant(fixture.columns.iter().map(|c| c.name.as_str()).collect())
+                        == significant(printer.iter().map(|c| c.name.as_str()).collect()),
                 "{}: the Table disagrees with the CRD's printer columns",
                 gvr.key()
             );

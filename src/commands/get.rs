@@ -24,8 +24,9 @@ use nu_protocol::{
 use serde_json::Value as Json;
 
 use crate::columns::schema::{self, Shape};
-use crate::columns::table::{self, Table, TableColumn};
-use crate::columns::{Columns, OutputFormat, PrinterColumn, builtin, crd, self_describing};
+use crate::columns::crd::{self, Crd};
+use crate::columns::table::{self, Table};
+use crate::columns::{Columns, OutputFormat, builtin, self_describing};
 use crate::completions::{
     complete_common_flag, complete_labels, complete_resource_instances, complete_resource_names,
     flag_prefix, flag_str, label_filter, positional_str, selection,
@@ -244,47 +245,41 @@ async fn fetch(client: &Client, entry: &ResourceEntry, q: &Query<'_>) -> kube::R
     Table::from_response(json).map_err(kube::Error::SerdeError)
 }
 
-/// The Table of `entry` and, unless the rows are the raw objects, the
-/// printer columns of a custom resource, checked against that Table.
-async fn fetch_with_columns(
+/// The Table of `entry` and, unless the rows are the raw objects, the CRD
+/// of a custom resource, read alongside.
+async fn fetch_with_crd(
     client: &Client,
     entry: &ResourceEntry,
     q: &Query<'_>,
     format: OutputFormat,
-) -> kube::Result<(Table, Option<Vec<PrinterColumn>>)> {
-    let table = fetch(client, entry, q).await?;
-    let printer = match format {
-        OutputFormat::Full => None,
-        _ => printer_columns(client, entry, q, &table.columns).await,
+) -> kube::Result<(Table, Option<Crd>)> {
+    let crd = async {
+        match format {
+            OutputFormat::Full => None,
+            _ => read_crd(client, entry, q).await,
+        }
     };
-    Ok((table, printer))
+    let (table, crd) = futures::join!(fetch(client, entry, q), crd);
+    Ok((table?, crd))
 }
 
-/// The CRD's printer columns for `entry`, when it is a custom resource
-/// nuke may read and its CRD agrees with `table`. A failure to read them
-/// is not a failure to get: the row falls back to the apiserver's cells,
-/// with a note.
-async fn printer_columns(
-    client: &Client,
-    entry: &ResourceEntry,
-    q: &Query<'_>,
-    table: &[TableColumn],
-) -> Option<Vec<PrinterColumn>> {
+/// The CRD of `entry`, when it is a custom resource nuke may read. A
+/// failure to read it is not a failure to get: the rows read the
+/// apiserver's cells, with a note.
+async fn read_crd(client: &Client, entry: &ResourceEntry, q: &Query<'_>) -> Option<Crd> {
     if builtin::find(&entry.group, &entry.version, &entry.plural).is_some() {
         return None;
     }
-    let columns = crd::printer_columns(
+    let crd = crd::read(
         q.env,
         client,
         &q.config.cluster_url,
         &entry.group,
-        &entry.version,
         &entry.plural,
-        table,
     )
     .await;
-    match columns {
-        Ok(columns) => columns,
+    match crd {
+        Ok(crd) => crd,
         Err(e) => {
             eprintln!("nuke: {}", crate::commands::describe(&e));
             None
@@ -298,12 +293,12 @@ async fn get_one_type(client: Client, entry: &ResourceEntry, q: &Query<'_>) -> R
         .format
         .unwrap_or(OutputFormat::default_for(q.name.is_some()));
     let (fetched, shapes) = futures::join!(
-        fetch_with_columns(&client, entry, q, format),
+        fetch_with_crd(&client, entry, q, format),
         crate::commands::shapes(q.env, &client, q.config, &entry.group, &entry.version),
     );
-    let (table, printer) = fetched?;
+    let (table, crd) = fetched?;
     let shape = shapes.as_ref().and_then(|shapes| shapes.kind(&entry.kind));
-    let rows = rows(entry, table, printer.as_deref(), shape, format, q);
+    let rows = rows(entry, table, crd.as_ref(), shape, format, q);
     match &q.name {
         Some(name) => rows.into_iter().next().ok_or_else(|| {
             anyhow::anyhow!(
@@ -333,14 +328,14 @@ async fn get_category(client: Client, entries: &[&ResourceEntry], q: &Query<'_>)
     let lists = join_all(
         entries
             .iter()
-            .map(|entry| fetch_with_columns(&client, entry, q, format)),
+            .map(|entry| fetch_with_crd(&client, entry, q, format)),
     );
     let (schemas, lists) = futures::join!(schemas, lists);
     let schemas: BTreeMap<_, _> = group_versions.into_iter().zip(schemas).collect();
 
     let mut record = Record::new();
     for (entry, result) in entries.iter().zip(lists) {
-        let (table, printer) = match result {
+        let (table, crd) = match result {
             Ok(fetched) => fetched,
             // Gone since discovery, or not listable after all: nothing to show.
             Err(kube::Error::Api(status)) if matches!(status.code, 404 | 405) => continue,
@@ -356,7 +351,7 @@ async fn get_category(client: Client, entries: &[&ResourceEntry], q: &Query<'_>)
         let shape = schemas
             .get(&(entry.group.as_str(), entry.version.as_str()))
             .and_then(|shapes| shapes.as_ref()?.kind(&entry.kind));
-        let rows = rows(entry, table, printer.as_deref(), shape, format, q);
+        let rows = rows(entry, table, crd.as_ref(), shape, format, q);
         record.push(category_key(entries, entry), Value::list(rows, q.span));
     }
     Ok(Value::record(record, q.span))
@@ -375,12 +370,13 @@ fn category_key(entries: &[&ResourceEntry], entry: &ResourceEntry) -> String {
 }
 
 /// The rows of `table` in `format`: the objects themselves for `full`,
-/// otherwise the resource's columns and the decorators; either way typed
-/// by the schema's `shape` of the kind, when the cluster serves one.
+/// otherwise the resource's columns (a custom resource's from its `crd`)
+/// and the decorators; either way typed by the schema's `shape` of the
+/// kind, when the cluster serves one.
 fn rows(
     entry: &ResourceEntry,
     table: Table,
-    printer: Option<&[PrinterColumn]>,
+    crd: Option<&Crd>,
     shape: Option<&Shape>,
     format: OutputFormat,
     q: &Query<'_>,
@@ -402,7 +398,7 @@ fn rows(
         &entry.version,
         &entry.plural,
         &table.columns,
-        printer,
+        crd.and_then(|crd| crd.columns(&entry.version)),
         entry.namespaced,
         shape,
     );

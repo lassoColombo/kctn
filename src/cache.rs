@@ -1,7 +1,7 @@
-//! What discovery, the CRD printer columns and the schemas share on disk:
-//! the files of one cluster live under a name made from its URL, are
-//! written atomically, and serve for kubectl's discovery TTL; an answer
-//! that is "none" or "forbidden" is stored as such ([`Stored`]).
+//! What discovery, the CRDs and the schemas share on disk: the files of one
+//! cluster live under a name made from its URL and are written atomically;
+//! discovery and the schemas serve for kubectl's discovery TTL, a schema
+//! that is "none" or "forbidden" stored as such ([`Stored`]).
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -13,8 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 
 /// How long a stored answer serves before it is fetched anew: kubectl's
-/// discovery TTL, so nuke and kubectl go stale together, and a CRD's
-/// columns with its resource.
+/// discovery TTL, so nuke and kubectl go stale together.
 pub const TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How long a forbidden read is remembered: short, since a role may be
@@ -24,9 +23,9 @@ pub const FORBIDDEN_TTL: Duration = Duration::from_secs(5 * 60);
 /// The file's form of [`Stored::Forbidden`].
 const FORBIDDEN: &str = "forbidden";
 
-/// What the cluster answered when asked for something nuke keeps per
-/// resource (a CRD's printer columns, a group-version's schema), as its
-/// file holds it: the value, `null`, or `"forbidden"`.
+/// What the cluster answered when asked for something nuke keeps for a
+/// TTL (a group-version's schema), as its file holds it: the value,
+/// `null`, or `"forbidden"`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stored<T> {
     Value(T),
@@ -115,10 +114,40 @@ mod tests {
         );
         assert_eq!(
             crate::columns::crd::file(root, &url, "cilium.io", "ciliumnodes"),
-            root.join("columns")
+            root.join("crd")
                 .join(&name)
                 .join("ciliumnodes.cilium.io.json")
         );
+    }
+
+    #[test]
+    fn stores_and_expires() {
+        let dir = std::env::temp_dir().join(format!("nuke-cache-test-{}", std::process::id()));
+        let path = dir.join("answer.json");
+        write(&path, &Stored::<Vec<i32>>::Absent).unwrap();
+        assert_eq!(read::<Vec<i32>>(&path), Some(Stored::Absent));
+        write(&path, &Stored::Value(vec![1])).unwrap();
+        assert_eq!(read::<Vec<i32>>(&path), Some(Stored::Value(vec![1])));
+        // A forbidden read replaces it, and serves for minutes only.
+        write(&path, &Stored::<Vec<i32>>::Forbidden).unwrap();
+        assert_eq!(read::<Vec<i32>>(&path), Some(Stored::Forbidden));
+        let age = |age: Duration| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        let past_forbidden = FORBIDDEN_TTL + Duration::from_secs(1);
+        age(past_forbidden);
+        assert_eq!(read::<Vec<i32>>(&path), None);
+        // The other answers keep discovery's TTL.
+        write(&path, &Stored::<Vec<i32>>::Absent).unwrap();
+        age(past_forbidden);
+        assert_eq!(read::<Vec<i32>>(&path), Some(Stored::Absent));
+        age(TTL + Duration::from_secs(1));
+        assert_eq!(read::<Vec<i32>>(&path), None);
+        // A file nuke did not write is no answer.
+        write_atomic(&path, b"\"other\"").unwrap();
+        assert_eq!(read::<Vec<i32>>(&path), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

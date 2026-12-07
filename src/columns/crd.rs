@@ -1,19 +1,20 @@
-//! A custom resource's printer columns, read from its CRD and kept under
-//! nuke's cache directory next to discovery:
-//! `<cache root>/columns/<percent-encoded cluster URL>/<plural>.<group>.json`,
-//! for [`crate::cache::TTL`]. The file holds every served version's
-//! `additionalPrinterColumns`, or `null` for a resource that has no CRD (a
-//! built-in, an aggregated API), so the miss is not repeated per call. A CRD
-//! nuke is not allowed to read (403) is stored as `"forbidden"` for
-//! [`cache::FORBIDDEN_TTL`] only, so a role that will never read it costs one
-//! request per five minutes rather than one per call, and a role granted
-//! since is picked up soon; the row reads the apiserver's cells meanwhile.
-//! An older nuke cannot parse the marker and simply reads the CRD again.
+//! A custom resource's CRD, as much of it as nuke reads (every served
+//! version's `additionalPrinterColumns`), kept under nuke's cache directory
+//! next to discovery:
+//! `<cache root>/crd/<percent-encoded cluster URL>/<plural>.<group>.json`.
 //!
-//! A CRD can change within the TTL (an operator upgrade). The Table of every
-//! `nuke get` names the columns the apiserver printed, so a stored answer
-//! that disagrees with it ([`stale`]), or does not serve the version asked
-//! for, is read anew at once.
+//! The file also holds the `uid` and `generation` of the CRD it was read
+//! from. Every `nuke get` of a resource nuke has no definitions for asks the
+//! apiserver for the CRD's metadata alone, alongside the list, and serves
+//! the file only while both still match: the apiserver bumps the generation
+//! on every change to a CRD's spec, and a CRD deleted and created again has
+//! a new uid, so an operator upgrade shows at the next call. Otherwise the
+//! CRD is read and the file written anew.
+//!
+//! A resource without a CRD (a built-in nuke has no definitions for, an
+//! aggregated API) answers 404, and a CRD nuke may not read answers 403:
+//! the rows read the apiserver's cells, and nothing is stored, so a role
+//! granted since is used at the next call.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,105 +22,138 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use http::Uri;
 use kube::Client;
+use kube::core::Request;
+use kube::core::params::GetParams;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use super::PrinterColumn;
-use super::table::TableColumn;
-use crate::cache::{self, Stored};
+use crate::cache;
 use crate::kube_env::KubeEnv;
-use crate::values::json_array;
+use crate::values::{json_array, json_i64, json_str};
 
-/// `<root>/columns/<cluster>/<plural>.<group>.json`.
+const CRDS: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+
+/// `<root>/crd/<cluster>/<plural>.<group>.json`.
 pub fn file(root: &Path, cluster_url: &Uri, group: &str, plural: &str) -> PathBuf {
-    root.join("columns")
+    root.join("crd")
         .join(cache::cluster_name(cluster_url))
         .join(format!("{plural}.{group}.json"))
 }
 
-/// What the cluster answered about a resource's CRD: every served
-/// version's printer columns; absent for a built-in or an aggregated
-/// resource; forbidden when nuke may not read it.
-type Answer = Stored<Versions>;
+/// What nuke keeps of a CRD: which CRD and which change of it was read,
+/// and every served version's printer columns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Crd {
+    #[serde(flatten)]
+    generation: Generation,
+    versions: BTreeMap<String, Vec<PrinterColumn>>,
+}
 
-type Versions = BTreeMap<String, Vec<PrinterColumn>>;
+/// A CRD's `metadata.uid` and `metadata.generation`: equal, the spec nuke
+/// read is the spec the apiserver serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Generation {
+    uid: String,
+    generation: i64,
+}
 
-/// The printer columns of `version` of the custom resource `plural.group`,
-/// given the columns of the Table the apiserver just printed for it.
-/// `None` when the resource has no CRD, nuke may not read it, or the CRD
-/// still disagrees with the Table once read anew: the row then reads the
-/// apiserver's cells.
-///
-/// The stored answer serves while it is younger than [`cache::TTL`], knows
-/// `version`, and agrees with the Table ([`stale`]); otherwise the CRD is
-/// read and stored again, once.
-pub async fn printer_columns(
+impl Generation {
+    fn of(crd: &Json) -> Self {
+        Self {
+            uid: json_str(crd, &["metadata", "uid"])
+                .unwrap_or_default()
+                .to_string(),
+            generation: json_i64(crd, &["metadata", "generation"]).unwrap_or_default(),
+        }
+    }
+}
+
+impl Crd {
+    /// What nuke keeps of `crd`, the CRD as the apiserver serves it.
+    pub fn of(crd: &Json) -> Self {
+        Self {
+            generation: Generation::of(crd),
+            versions: columns_of(crd),
+        }
+    }
+
+    /// The printer columns of `version`; `None` for a version the CRD does
+    /// not serve.
+    pub fn columns(&self, version: &str) -> Option<&[PrinterColumn]> {
+        self.versions.get(version).map(Vec::as_slice)
+    }
+}
+
+/// The CRD of the custom resource `plural.group`: the stored one while its
+/// uid and generation are the apiserver's, else read and stored anew.
+/// `None` when the resource has no CRD or nuke may not read it.
+pub async fn read(
     env: &KubeEnv,
     client: &Client,
     cluster_url: &Uri,
     group: &str,
-    version: &str,
     plural: &str,
-    table: &[TableColumn],
-) -> Result<Option<Vec<PrinterColumn>>> {
-    // The core group has no CRDs; the caller spares the built-in groups.
+) -> Result<Option<Crd>> {
+    // The core group has no CRDs; the caller spares the built-ins.
     if group.is_empty() {
         return Ok(None);
     }
+    let name = format!("{plural}.{group}");
+    let Some(metadata) = get(client, &name, true).await? else {
+        return Ok(None);
+    };
     let path = env
         .cache_root()
         .map(|root| file(&root, cluster_url, group, plural));
-    if let Lookup::Serve(columns) = lookup(path.as_deref().and_then(cache::read), version, table) {
-        return Ok(columns);
+    let current = Generation::of(&metadata);
+    if let Some(stored) = path
+        .as_deref()
+        .and_then(stored)
+        .filter(|crd| crd.generation == current)
+    {
+        return Ok(Some(stored));
     }
-    let answer = fetch(client, group, plural).await?;
+    let Some(crd) = get(client, &name, false).await? else {
+        return Ok(None);
+    };
+    // What the CRD itself says, should it have changed since the metadata.
+    let crd = Crd::of(&crd);
     if let Some(path) = &path {
-        // A failed write only costs the next call a fetch.
-        let _ = cache::write(path, &answer);
+        // A failed write only costs the next call a read of the CRD.
+        let _ = write(path, &crd);
     }
-    Ok(match answer {
-        Answer::Value(versions) => Some(versions.get(version).cloned().unwrap_or_default())
-            .filter(|columns| !stale(columns, table)),
-        Answer::Absent | Answer::Forbidden => None,
-    })
+    Ok(Some(crd))
 }
 
-/// What a stored answer is worth for `version` against `table`.
-#[derive(Debug, PartialEq)]
-enum Lookup {
-    /// These columns, or none for a resource without a CRD.
-    Serve(Option<Vec<PrinterColumn>>),
-    /// Nothing usable is stored: read the CRD.
-    Refetch,
-}
-
-/// A stored "no CRD" or "forbidden" serves as is (the row reads the
-/// cells); stored versions serve when they know `version` and agree with
-/// the Table; anything else is read anew.
-fn lookup(stored: Option<Answer>, version: &str, table: &[TableColumn]) -> Lookup {
-    match stored {
-        Some(Answer::Absent | Answer::Forbidden) => Lookup::Serve(None),
-        Some(Answer::Value(mut versions)) => match versions.remove(version) {
-            Some(columns) if !stale(&columns, table) => Lookup::Serve(Some(columns)),
-            _ => Lookup::Refetch,
-        },
-        None => Lookup::Refetch,
-    }
-}
-
-async fn fetch(client: &Client, group: &str, plural: &str) -> Result<Answer> {
-    let url = format!("/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{plural}.{group}");
-    let request = http::Request::get(url).body(Vec::new())?;
+/// The CRD `name`, or its metadata alone; `None` for a 404 (no such CRD)
+/// or a 403 (nuke may not read it).
+async fn get(client: &Client, name: &str, metadata_only: bool) -> Result<Option<Json>> {
+    let crds = Request::new(CRDS);
+    let request = match metadata_only {
+        true => crds.get_metadata(name, &GetParams::default())?,
+        false => crds.get(name, &GetParams::default())?,
+    };
     match client.request::<Json>(request).await {
-        Ok(crd) => Ok(Answer::Value(columns_of(&crd))),
-        Err(kube::Error::Api(status)) if status.code == 404 => Ok(Answer::Absent),
-        Err(kube::Error::Api(status)) if status.code == 403 => Ok(Answer::Forbidden),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("reading the CRD {plural}.{group}"))),
+        Ok(json) => Ok(Some(json)),
+        Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404) => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("reading the CRD {name}"))),
     }
+}
+
+/// The CRD stored at `path`; `None` for no file, or one nuke did not write.
+fn stored(path: &Path) -> Option<Crd> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Store `crd` at `path`, atomically.
+fn write(path: &Path, crd: &Crd) -> Result<()> {
+    cache::write_atomic(path, &serde_json::to_vec(crd)?)
 }
 
 /// Every served version's `additionalPrinterColumns`, as the CRD declares
 /// them; a version without any has the empty list.
-pub fn columns_of(crd: &Json) -> Versions {
+pub fn columns_of(crd: &Json) -> BTreeMap<String, Vec<PrinterColumn>> {
     json_array(crd, &["spec", "versions"])
         .iter()
         .filter_map(|v| {
@@ -133,155 +167,57 @@ pub fn columns_of(crd: &Json) -> Versions {
         .collect()
 }
 
-/// Whether the Table the apiserver printed disagrees with `printer`, which
-/// means the CRD changed since `printer` was stored. The apiserver prints
-/// Name, then the printer columns (Age when there are none), so the two
-/// agree on every other name, in order. A Table without columns (a plain
-/// list) says nothing.
-pub fn stale(printer: &[PrinterColumn], table: &[TableColumn]) -> bool {
-    fn significant<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
-        names
-            .filter(|n| !n.eq_ignore_ascii_case("name") && !n.eq_ignore_ascii_case("age"))
-            .map(str::to_lowercase)
-            .collect()
-    }
-    !table.is_empty()
-        && significant(table.iter().map(|c| c.name.as_str()))
-            != significant(printer.iter().map(|c| c.name.as_str()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::{Duration, SystemTime};
+
+    fn crd(uid: &str, generation: i64) -> Json {
+        json!({
+            "metadata": {"name": "widgets.example.io", "uid": uid, "generation": generation},
+            "spec": {"versions": [
+                {"name": "v1", "additionalPrinterColumns": [
+                    {"name": "Ready", "type": "string", "jsonPath": ".status.ready"},
+                    {"name": "Age", "type": "date", "jsonPath": ".metadata.creationTimestamp", "priority": 1}
+                ]},
+                {"name": "v1beta1"}
+            ]}
+        })
+    }
 
     #[test]
     fn reads_the_columns_of_every_version() {
-        let crd = json!({"spec": {"versions": [
-            {"name": "v1", "additionalPrinterColumns": [
-                {"name": "Ready", "type": "string", "jsonPath": ".status.ready"},
-                {"name": "Age", "type": "date", "jsonPath": ".metadata.creationTimestamp", "priority": 1}
-            ]},
-            {"name": "v1beta1"}
-        ]}});
-        let versions = columns_of(&crd);
-        assert_eq!(versions["v1"].len(), 2);
-        assert_eq!(versions["v1"][1].priority, 1);
-        assert!(versions["v1beta1"].is_empty());
+        let crd = Crd::of(&crd("u", 1));
+        let v1 = crd.columns("v1").unwrap();
+        assert_eq!(v1.len(), 2);
+        assert_eq!(v1[1].priority, 1);
+        assert_eq!(crd.columns("v1beta1"), Some(&[][..]));
+        assert_eq!(crd.columns("v2"), None);
     }
 
+    /// A stored CRD is the apiserver's only while its uid and generation
+    /// are; what is stored reads back, and a file nuke did not write is
+    /// none.
     #[test]
-    fn a_table_that_disagrees_is_stale() {
-        let printer = |names: &[&str]| -> Vec<PrinterColumn> {
-            names
-                .iter()
-                .map(|n| PrinterColumn {
-                    name: n.to_string(),
-                    r#type: "string".into(),
-                    json_path: ".x".into(),
-                    priority: 0,
-                })
-                .collect()
-        };
-        let table = |names: &[&str]| -> Vec<TableColumn> {
-            names
-                .iter()
-                .map(|n| TableColumn {
-                    name: n.to_string(),
-                    ..Default::default()
-                })
-                .collect()
-        };
-        let ready = printer(&["Ready", "Age"]);
-        assert!(!stale(&ready, &table(&["Name", "Ready", "Age"])));
-        assert!(!stale(&printer(&[]), &table(&["Name", "Age"])));
-        assert!(!stale(&ready, &[]));
-        assert!(stale(&ready, &table(&["Name", "Ready", "Status", "Age"])));
-        assert!(stale(&ready, &table(&["Name", "Synced", "Age"])));
-        assert!(stale(&printer(&["A", "B"]), &table(&["Name", "B", "A"])));
-    }
+    fn a_stored_crd_serves_its_generation_only() {
+        let read = Crd::of(&crd("u", 2));
+        let metadata = |uid: &str, generation: i64| json!({"metadata": {"uid": uid, "generation": generation}});
+        assert_eq!(read.generation, Generation::of(&metadata("u", 2)));
+        // The spec changed since: the generation moved.
+        assert_ne!(read.generation, Generation::of(&metadata("u", 3)));
+        // Deleted and created again: a new uid, whatever the generation.
+        assert_ne!(read.generation, Generation::of(&metadata("w", 2)));
 
-    #[test]
-    fn a_stored_answer_serves_only_what_the_table_agrees_with() {
-        let ready = vec![PrinterColumn {
-            name: "Ready".into(),
-            r#type: "string".into(),
-            json_path: ".status.ready".into(),
-            priority: 0,
-        }];
-        let table = |names: &[&str]| -> Vec<TableColumn> {
-            names
-                .iter()
-                .map(|n| TableColumn {
-                    name: n.to_string(),
-                    ..Default::default()
-                })
-                .collect()
-        };
-        let stored = || {
-            Some(Answer::Value(
-                [("v1".to_string(), ready.clone())].into_iter().collect(),
-            ))
-        };
-        let agreeing = table(&["Name", "Ready", "Age"]);
-        assert_eq!(
-            lookup(stored(), "v1", &agreeing),
-            Lookup::Serve(Some(ready.clone()))
-        );
-        // The CRD changed since: a new column.
-        assert_eq!(
-            lookup(stored(), "v1", &table(&["Name", "Ready", "Synced", "Age"])),
-            Lookup::Refetch
-        );
-        // A version the stored CRD did not serve.
-        assert_eq!(lookup(stored(), "v2", &agreeing), Lookup::Refetch);
-        assert_eq!(
-            lookup(Some(Answer::Absent), "v1", &agreeing),
-            Lookup::Serve(None)
-        );
-        assert_eq!(
-            lookup(Some(Answer::Forbidden), "v1", &agreeing),
-            Lookup::Serve(None)
-        );
-        assert_eq!(lookup(None, "v1", &agreeing), Lookup::Refetch);
-    }
-
-    #[test]
-    fn stores_and_expires() {
         let dir = std::env::temp_dir().join(format!("nuke-crd-test-{}", std::process::id()));
         let url: Uri = "https://127.0.0.1:6443".parse().unwrap();
-        let path = file(&dir, &url, "cilium.io", "ciliumnodes");
-        assert!(
-            path.ends_with("columns/https%3A%2F%2F127.0.0.1%3A6443/ciliumnodes.cilium.io.json")
-        );
-        cache::write(&path, &Answer::Absent).unwrap();
-        assert_eq!(cache::read::<Versions>(&path), Some(Answer::Absent));
-        let versions: Versions = [("v2".to_string(), vec![])].into_iter().collect();
-        cache::write(&path, &Answer::Value(versions.clone())).unwrap();
-        assert_eq!(
-            cache::read::<Versions>(&path),
-            Some(Answer::Value(versions.clone()))
-        );
-        // A forbidden read replaces it, and serves for minutes only.
-        cache::write(&path, &Answer::Forbidden).unwrap();
-        assert_eq!(cache::read::<Versions>(&path), Some(Answer::Forbidden));
-        let age = |path: &Path, age: Duration| {
-            let file = std::fs::File::options().write(true).open(path).unwrap();
-            file.set_modified(SystemTime::now() - age).unwrap();
-        };
-        let past_forbidden = cache::FORBIDDEN_TTL + Duration::from_secs(1);
-        age(&path, past_forbidden);
-        assert_eq!(cache::read::<Versions>(&path), None);
-        // The other answers keep discovery's TTL.
-        cache::write(&path, &Answer::Absent).unwrap();
-        age(&path, past_forbidden);
-        assert_eq!(cache::read::<Versions>(&path), Some(Answer::Absent));
-        age(&path, cache::TTL + Duration::from_secs(1));
-        assert_eq!(cache::read::<Versions>(&path), None);
-        // A file nuke did not write is no answer.
-        cache::write_atomic(&path, b"\"other\"").unwrap();
-        assert_eq!(cache::read::<Versions>(&path), None);
+        let path = file(&dir, &url, "example.io", "widgets");
+        assert!(path.ends_with("crd/https%3A%2F%2F127.0.0.1%3A6443/widgets.example.io.json"));
+        assert_eq!(stored(&path), None);
+        write(&path, &read).unwrap();
+        assert_eq!(stored(&path), Some(read));
+        // The form an older nuke wrote, or anything else, is no CRD.
+        cache::write_atomic(&path, b"\"forbidden\"").unwrap();
+        assert_eq!(stored(&path), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
